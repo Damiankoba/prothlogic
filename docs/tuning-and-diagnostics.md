@@ -76,8 +76,9 @@ a small number on a large transform must give the same RES64 as on its normal on
 The *classic* engine uses a zero-padded integer transform.
 The *hybrid* engine needs no zero padding, so its transform is half as long; it is used whenever it has a plan.
 *Wide digits* put about twice as many bits in each digit and use 6 or 7 primes instead of 3 or 4.
-This moves less data and is faster for large numbers. With 7 primes the bound is proven for the worst case;
-with 6 primes it holds for typical values, and the error check stands guard.
+This moves less data and is faster for large numbers. The "7" plan proves the bound for the worst case; it
+uses 7 primes, or 5 or 6 when fewer are enough for that n and k (the cheapest is taken, `LOTR_GPU_WNP` forces
+a count). The "6" plan holds for typical values, and the error check stands guard.
 
 **What ProthLogic does by itself.** For a large number it times the normal plan against the 7-prime
 wide plan, checks that both give the same value, and keeps the faster one. You see a line like:
@@ -94,12 +95,13 @@ The Gerbicz–Li check verifies the squarings in blocks (see the User Guide, sec
 
 | Variable | Default | What it does |
 |---|---|---|
-| `LOTR_GEC_L=L` | 256 | block size: a block has L × L squarings (256 × 256 = 65,536) |
+| `LOTR_GEC_L=L` | 256 CPU, 512 GPU | block size: a block has L × L squarings (256 × 256 = 65,536; 512 × 512 = 262,144) |
 | `LOTR_GEC_INJECT=i` | off | flips one bit once, after squaring i: the check must find it and redo the block |
 | `LOTR_GEC_OFF=1` | off | turns the check off. **For speed comparisons only, never for real tests** |
 
 **Block size.** A larger block costs a little less time per squaring, but a failed check repeats more work
-and checkpoints are written less often. The default suits most sizes.
+and checkpoints are written less often. The card uses 512: there the end of a block (the check, reading the
+value back, the checkpoint) costs more than on the CPU, so a longer block pays off. The defaults suit most sizes.
 
 **Testing the check.** `LOTR_GEC_INJECT` shows that the check works on your hardware:
 
@@ -208,6 +210,7 @@ and all of them give the same results, only at a different speed.
 | `LOTR_GPU_COL9=0` | on | the 1024-row column pass instead of the 512-row one (wide digits) |
 | `LOTR_GPU_CRTF=1` | off | a different reconstruction method (CRT) for normal digits |
 | `LOTR_GPU_L2P=MB` | off | keep part of the data pinned in the card's L2 cache (experiment) |
+| `LOTR_GPU_WNP=5/6/7` | cheapest | the 7-prime wide plan (proven bound) with exactly 5, 6 or 7 primes; by default the cheapest that keeps the bound |
 
 ### Sieve
 
@@ -215,3 +218,4 @@ and all of them give the same results, only at a different speed.
 |---|---|---|
 | `LOTR_NSIEVE_BSGS=0/1/2` | 3 | fixed-k sieve method: 0 simple walk, 1–3 baby-step giant-step versions |
 | `LOTR_NSIEVE_MB=8..11` | automatic | baby-step table size 2^MB |
+| `LOTR_NSIEVE_QR=0` | on | fixed-k sieve without the quadratic residue filter (about 1.6 times slower, same result) |

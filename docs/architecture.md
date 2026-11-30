@@ -89,7 +89,7 @@ Checkpoints always hold the plain X, so they do not depend on the engine.
 
 ### The Gerbicz–Li check
 
-The squarings are done in blocks of L × M squarings (256 × 256 by default). Let v₀ be the value at the start
+The squarings are done in blocks of L × M squarings (256 × 256 by default on the CPU, 512 × 512 on the GPU). Let v₀ be the value at the start
 of a block and vⱼ the value after j·L squarings. During the block the program also keeps the product
 
     d = v₀ · v₁ · … · v_(M−1)
@@ -260,6 +260,18 @@ solved by **baby-step giant-step**. Write n = n₀ + g·m + j with 0 ≤ j < m:
 A match gives n = n₀ + g·m + j. A range of R values of n costs about m + R/m steps instead of R, and m is chosen
 near √R / 2. One warp (a group of 32 GPU threads that run together) handles one prime. Table entries are short fingerprints; every match is checked exactly,
 so a fingerprint clash can never remove a candidate by mistake.
+
+**Quadratic residue filter.** Before the search, one Jacobi symbol (−k | p) tells a lot about the answer
+(public math: 2 is a square mod p exactly when p ≡ ±1 (mod 8)):
+
+- p ≡ ±1 (mod 8): every 2ⁿ is a square mod p, so if −k is not a square, k·2ⁿ ≡ −1 has no solution and the
+  whole prime is skipped (about a quarter of all primes);
+- p ≡ ±3 (mod 8): 2ⁿ is a square only for even n, so the symbol fixes the parity of n, and the search walks
+  over powers of 4 through half of the range.
+
+The primes are split on the card into a "full range" list and a "half range" list, and each list gets its
+own launch with its own table size, so warps of one block do equal work. Together this halves the work per
+prime; the list of survivors is identical (`LOTR_NSIEVE_QR=0` turns the filter off for comparisons).
 
 The primes themselves are produced on the card with a segmented sieve of Eratosthenes.
 
