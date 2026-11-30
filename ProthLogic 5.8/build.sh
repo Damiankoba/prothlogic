@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) Damian Koba.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # Build ProthLogic for the hardware of THIS machine (detection of the CPU and the NVIDIA cards).
 #
 # Usage:
