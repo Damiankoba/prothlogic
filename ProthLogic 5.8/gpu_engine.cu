@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 // The check kernels: 2^-n / 2^n powering without multiplications, O(1) k membership test.
 // LOTR_SIEVE_PROFILE=1 prints sieve stage timings.
@@ -52,7 +53,9 @@ static uint64_t* d_sparse_ks = nullptr;
 static uint32_t current_num_ks = 0;
 static uint64_t current_allocated_window_size = 0;
 
+static std::vector<uint64_t> g_small_primes_host;     // the same primes on the host: how many a window needs
 extern "C" void load_small_primes_to_gpu(const uint64_t* small_primes, uint64_t num_small_primes) {
+    g_small_primes_host.assign(small_primes, small_primes + num_small_primes);
     if (d_small_primes_vram != nullptr) {
         cudaFree(d_small_primes_vram);
     }
@@ -135,11 +138,45 @@ __global__ void mark_large_warp_kernel(
     }
 }
 
+// Huge primes (p >= window_size / 64, at most ~32 odd multiples in a window): one thread per prime instead of a warp
+// (31 idle lanes of mark_large_warp_kernel); the same bits.
+__global__ void mark_huge_thread_kernel(
+    uint32_t* d_bitmask,
+    uint64_t window_start,
+    uint64_t window_size,
+    const uint64_t* primes,
+    uint64_t num_primes)
+{
+    const uint64_t t = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= num_primes) return;
+    const uint64_t p = primes[t];
+    const uint64_t window_end = window_start + window_size;
+    if (p < 3 || p * p >= window_end) return;
+    uint64_t m = ((window_start + p - 1) / p) * p;
+    if (m < p * p) m = p * p;
+    if ((m & 1ULL) == 0) m += p;
+    const uint64_t elements = window_size / 2;
+    for (uint64_t i = (m - window_start) / 2; i < elements; i += p) atomicAnd(&d_bitmask[i >> 5], ~(1u << (i & 31)));
+}
+
+// A window [window_start, window_start + window_size) needs only the primes with p^2 < its end: the rest of the small
+// primes (up to sqrt(pmax)) were launched for every window and returned at once (pmax 3e18: ~85M warps a window ->
+// the k sieve at 1e12 ran at 0.9 instead of 1.9 G p/s). Same bitmask: those primes never marked anything.
 extern "C" void generate_sieve_window_on_gpu_vram(
     uint64_t window_start,
     uint64_t window_size,
     uint64_t num_small_primes)
 {
+    {
+        const uint64_t window_end = window_start + window_size;
+        uint64_t r = (uint64_t)std::sqrt((double)window_end);
+        while (r > 0 && r * r >= window_end) --r;                  // the largest r with r^2 < window_end
+        while ((r + 1) * (r + 1) < window_end) ++r;
+        const size_t hn = std::min<size_t>((size_t)num_small_primes, g_small_primes_host.size());
+        const uint64_t need = (uint64_t)(std::upper_bound(g_small_primes_host.begin(), g_small_primes_host.begin() + hn, r) -
+                                         g_small_primes_host.begin());
+        if (need < num_small_primes) num_small_primes = need;
+    }
     uint64_t elements = window_size / 2;
     uint32_t num_words = (elements + 31) / 32;
     size_t required_bytes = num_words * sizeof(uint32_t);
@@ -166,12 +203,25 @@ extern "C" void generate_sieve_window_on_gpu_vram(
             d_vram_bit_mask, window_start, window_size, d_small_primes_vram, num_tile_primes
         );
     }
-    // 2) large primes: one warp per prime (4 warps in a block of 128 threads)
+    // 2) large primes: one warp per prime (4 warps in a block of 128 threads); 3) the huge ones (>= window_size / 64):
+    //    one thread per prime
     uint64_t num_large = (num_small_primes > num_tile_primes) ? (num_small_primes - num_tile_primes) : 0;
+    uint64_t num_warp = num_large;
     if (num_large > 0) {
-        uint64_t blocks = (num_large + 3) / 4;
+        const auto b = g_small_primes_host.begin();
+        const uint64_t split = (uint64_t)(std::lower_bound(b + num_tile_primes, b + num_small_primes, window_size / 64) - b);
+        num_warp = split - num_tile_primes;
+    }
+    if (num_warp > 0) {
+        uint64_t blocks = (num_warp + 3) / 4;
         mark_large_warp_kernel<<<(unsigned)blocks, 128>>>(
-            d_vram_bit_mask, window_start, window_size, d_small_primes_vram + num_tile_primes, num_large
+            d_vram_bit_mask, window_start, window_size, d_small_primes_vram + num_tile_primes, num_warp
+        );
+    }
+    const uint64_t num_huge = num_large - num_warp;
+    if (num_huge > 0) {
+        mark_huge_thread_kernel<<<(unsigned)((num_huge + 255) / 256), 256>>>(
+            d_vram_bit_mask, window_start, window_size, d_small_primes_vram + num_tile_primes + num_warp, num_huge
         );
     }
 
@@ -677,6 +727,26 @@ __global__ void __launch_bounds__(BSGS2_WARPS * 32, 4) check_n_range_bsgs2_kerne
 //  - baby start 2^(-L) = monty(2^32, 2^(32-L)) for p > 2^32 (one multiplication instead of up to 31 halvings).
 // LOTR_NSIEVE_MB=8..11 forces m (tests); LOTR_NSIEVE_BSGS: 0 walk, 1 v1, 2 v2, otherwise v3.
 // -------------------------------------------------------------------------
+// The quadratic residue filter (qr != 0, LOTR_NSIEVE_QR=0 off): k 2^n == -1 (mod p) means 2^n == -k^-1, so by Legendre
+// (2|p)^n = (-k|p). p == +-1 (mod 8): 2 is a square, so (-k|p) = -1 -> no n at all, the prime is skipped;
+// p == +-3 (mod 8): (2|p) = -1 fixes the parity of n ((-k|p) = +1: n even), the BSGS runs on that half with the base 4
+// (n = n0 + 2i: baby values -4^-j, giant steps 4^m). Same output, ~1/4 of the primes skipped and ~1/2 at half range.
+// The binary Jacobi symbol (a|n), n odd, 0 <= a < n: shifts and subtractions only (no 64-bit division on the GPU)
+__device__ __forceinline__ int bsgs_jacobi(uint64_t a, uint64_t n) {
+    int t = 1;
+    while (a) {
+        const int z = __ffsll((long long)a) - 1;
+        a >>= z;
+        if ((z & 1) && ((n & 7) == 3 || (n & 7) == 5)) t = -t;   // (2|n) = -1 for n == +-3 (mod 8)
+        if (a < n) {                                               // reciprocity: both odd
+            const uint64_t s = a; a = n; n = s;
+            if ((a & n & 3) == 3) t = -t;
+        }
+        a -= n;
+    }
+    return n == 1 ? t : 0;
+}
+
 template <int MB> struct Bsgs3 {
     static constexpr int M = 1 << MB;
     static constexpr int HB = MB + 1;
@@ -694,7 +764,8 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
     uint64_t k_val,
     uint32_t n_start,
     uint32_t range,
-    uint64_t count)
+    uint64_t count,
+    int qr)
 {
     typedef Bsgs3<MB> C;
     __shared__ uint32_t s_tab[C::W][C::H];
@@ -708,6 +779,21 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
     if (p < 3) return;
     const uint64_t k_mod = bsgs2_mod(k_val, p);
     if (k_mod == 0) return;                         // p | k: p never divides k*2^n+1
+    // the quadratic residue filter (above): sh = 1 -> only n = n_start + o0 + 2i, i < rr (the base 4)
+    uint32_t sh = 0, o0 = 0, rr = range;
+    if (qr) {
+        const int s = bsgs_jacobi(p - k_mod, p);   // (-k|p), +-1 (p does not divide k)
+        const uint32_t p8 = (uint32_t)(p & 7);
+        if (p8 == 1 || p8 == 7) {
+            if (s < 0) return;                      // 2 a square, -k not: no n (the whole warp)
+        } else {
+            const uint32_t par = s > 0 ? 0u : 1u;   // (-1)^n = (-k|p)
+            o0 = ((n_start & 1u) == par) ? 0u : 1u;
+            if (o0 >= range) return;
+            rr = (range - o0 + 1) / 2;
+            sh = 1;
+        }
+    }
     const uint64_t p_inv = calc_p_inv(p);
     const uint64_t one = bsgs2_r64(p);              // 1 in Montgomery form
     const bool big = p > (1ULL << 32);
@@ -716,15 +802,17 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
     for (uint32_t s = lane; s < (uint32_t)C::H; s += 32) tab[s] = BSGS2_EMPTY;
     __syncwarp();
 
-    // baby steps: lane L stores j = L + 32t (t = 0 .. m/32-1), the value -2^(-j) mod p
+    // baby steps: lane L stores j = L + 32t (t = 0 .. m/32-1), the value -b^(-j) mod p, b = 2^(2^sh) (2 or 4)
     uint64_t x;
     if (big) {
-        x = monty_mul(1ULL << 32, 1ULL << (32 - lane), p, p_inv);       // 2^(32 + 32 - L - 64) = 2^(-L)
+        x = sh ? monty_mul(1ULL << (32 - lane), 1ULL << (32 - lane), p, p_inv)   // 2^(64 - 2L - 64) = 4^(-L)
+               : monty_mul(1ULL << 32, 1ULL << (32 - lane), p, p_inv);           // 2^(32 + 32 - L - 64) = 2^(-L)
     } else {
         x = 1;
-        for (uint32_t t = 0; t < lane; ++t) x = (x & 1ULL) ? ((x + p) >> 1) : (x >> 1);
+        for (uint32_t t = 0; t < (lane << sh); ++t) x = (x & 1ULL) ? ((x + p) >> 1) : (x >> 1);
     }
-    const uint64_t step = big ? (1ULL << 32) : ((1ULL << 32) % p);       // 2^(-32) in Montgomery form = 2^32 mod p
+    // b^(-32): 2^(-32) = monty(x, 2^32 mod p); 4^(-32) = 2^(-64) = monty(x, 1)
+    const uint64_t step = sh ? 1ULL : big ? (1ULL << 32) : ((1ULL << 32) % p);
     bool dup = false;
     for (uint32_t t = 0; t < (uint32_t)C::M / 32; ++t) {
         const uint32_t j = lane + 32 * t;
@@ -736,12 +824,12 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
         while (true) {
             const uint32_t old = atomicCAS(&tab[slot], BSGS2_EMPTY, entry);
             if (old == BSGS2_EMPTY) break;
-            if ((old >> MB) == fp) {                // the same fingerprint: the same value? <=> 2^|j - j'| == 1
+            if ((old >> MB) == fp) {                // the same fingerprint: the same value? <=> b^|j - j'| == 1
                 const uint32_t jo = old & (uint32_t)(C::M - 1);
-                const uint32_t d = (j > jo) ? j - jo : jo - j;
+                const uint32_t d = ((j > jo) ? j - jo : jo - j) << sh;
                 uint64_t y = 1;
                 for (uint32_t i = 0; i < d; ++i) { y <<= 1; if (y >= p) y -= p; }
-                if (y == 1) { dup = true; break; }  // ord_p(2) divides d < m
+                if (y == 1) { dup = true; break; }  // ord_p(b) divides |j - j'| < m
             }
             slot = (slot + 1) & (uint32_t)(C::H - 1);
         }
@@ -750,7 +838,7 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
     const bool fallback = __any_sync(0xFFFFFFFFu, dup);
     __syncwarp();
 
-    if (fallback) {                                 // ord_p(2) < m: the plain walk, the range split between the lanes
+    if (fallback) {                                 // ord_p(b) < m: the plain walk (all n), the range split between the lanes
         const uint32_t ws = (range + 31) / 32;
         const uint32_t a = lane * ws;
         if (a >= range) return;
@@ -764,14 +852,14 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
         return;
     }
 
-    // giant steps: lane L takes g = g0 .. g1-1
-    const uint32_t giants = (range + C::M - 1) / C::M;
+    // giant steps: lane L takes g = g0 .. g1-1 (n = n_start + o0 + ((g m + j) << sh))
+    const uint32_t giants = (rr + C::M - 1) / C::M;
     const uint32_t gs = (giants + 31) / 32;
     const uint32_t g0 = lane * gs;
     if (g0 >= giants) return;
     const uint32_t g1 = (g0 + gs < giants) ? g0 + gs : giants;
-    const uint64_t m_mont = bsgs2_mpow2(C::M, one, p, p_inv);                                   // 2^m, Montgomery form
-    uint64_t G = monty_mul(bsgs2_mpow2(n_start + g0 * C::M, one, p, p_inv), k_mod, p, p_inv);  // k * 2^(n_start + g0*m)
+    const uint64_t m_mont = bsgs2_mpow2((uint32_t)C::M << sh, one, p, p_inv);                  // b^m, Montgomery form
+    uint64_t G = monty_mul(bsgs2_mpow2(n_start + o0 + ((g0 * (uint32_t)C::M) << sh), one, p, p_inv), k_mod, p, p_inv);
     for (uint32_t g = g0; g < g1; ++g) {
         const uint64_t h = G * 0x9E3779B97F4A7C15ULL;
         uint32_t slot = (uint32_t)(h >> (64 - C::HB));
@@ -779,13 +867,13 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
         if (fp == C::FPMASK) fp = C::FPMASK - 1;
         uint32_t e;
         while ((e = tab[slot]) != BSGS2_EMPTY) {
-            if ((e >> MB) == fp) {                  // a candidate: check G * 2^j == -1 exactly
+            if ((e >> MB) == fp) {                  // a candidate: check G * b^j == -1 exactly
                 const uint32_t j = e & (uint32_t)(C::M - 1);
                 uint64_t c = G;
-                for (uint32_t t = 0; t < j; ++t) { c <<= 1; if (c >= p) c -= p; }
+                for (uint32_t t = 0; t < (j << sh); ++t) { c <<= 1; if (c >= p) c -= p; }
                 if (c == p - 1) {
                     const uint32_t off = g * C::M + j;
-                    if (off < range) is_candidate[off] = 0;
+                    if (off < rr) is_candidate[o0 + (off << sh)] = 0;
                     break;
                 }
             }
@@ -796,9 +884,61 @@ __global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_ra
 }
 
 template <int MB>
-static void launch_bsgs3(uint8_t* cand, const uint64_t* primes, uint64_t k, uint32_t n_start, uint32_t range, uint64_t count) {
+static void launch_bsgs3(uint8_t* cand, const uint64_t* primes, uint64_t k, uint32_t n_start, uint32_t range, uint64_t count,
+                         int qr) {
+    if (count == 0) return;
     const uint64_t blocks = (count + Bsgs3<MB>::W - 1) / Bsgs3<MB>::W;
-    check_n_range_bsgs3_kernel<MB><<<(unsigned)blocks, Bsgs3<MB>::W * 32>>>(cand, primes, k, n_start, range, count);
+    check_n_range_bsgs3_kernel<MB><<<(unsigned)blocks, Bsgs3<MB>::W * 32>>>(cand, primes, k, n_start, range, count, qr);
+}
+static void launch_bsgs3_mb(int mb, uint8_t* cand, const uint64_t* primes, uint64_t k, uint32_t n_start, uint32_t range,
+                            uint64_t count, int qr) {
+    switch (mb) {
+    case 8:  launch_bsgs3<8>(cand, primes, k, n_start, range, count, qr); break;
+    case 9:  launch_bsgs3<9>(cand, primes, k, n_start, range, count, qr); break;
+    case 10: launch_bsgs3<10>(cand, primes, k, n_start, range, count, qr); break;
+    default: launch_bsgs3<11>(cand, primes, k, n_start, range, count, qr); break;
+    }
+}
+
+// The quadratic residue filter before the BSGS: one warp per prime holds a block (its shared table) until the slowest
+// warp of the block is done, so the skipped primes and the half ranges mixed with the full ones gave only ~1.24x. The
+// split puts the primes into two lists - full (p == +-1 mod 8, (-k|p) = +1) and half (p == +-3 mod 8) - and drops the
+// rest (p == +-1 mod 8, (-k|p) = -1; p | k); each list then runs as its own launch with its own m (the half range a
+// smaller one). Warp-aggregated appends (one atomicAdd per warp and list); the order inside a list does not matter
+// (a hit only clears a byte).
+__global__ void bsgs_qr_split_kernel(const uint64_t* primes, uint64_t count, uint64_t k_val, uint64_t* full, uint64_t* half,
+                                     int* cnt) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int cls = 0;                                    // 0 none, 1 full, 2 half
+    uint64_t p = 0;
+    if (i < count) {
+        p = primes[i];
+        if (p >= 3) {
+            const uint64_t km = bsgs2_mod(k_val, p);
+            if (km != 0) {
+                const uint32_t p8 = (uint32_t)(p & 7);
+                cls = (p8 == 1 || p8 == 7) ? (bsgs_jacobi(p - km, p) > 0 ? 1 : 0) : 2;
+            }
+        }
+    }
+    const uint32_t lane = threadIdx.x & 31;
+    for (int c = 1; c <= 2; ++c) {
+        const uint32_t m = __ballot_sync(0xFFFFFFFFu, cls == c);
+        if (!m) continue;
+        const int leader = __ffs(m) - 1;
+        int base = 0;
+        if ((int)lane == leader) base = atomicAdd(&cnt[c - 1], __popc(m));
+        base = __shfl_sync(0xFFFFFFFFu, base, leader);
+        if (cls == c) (c == 1 ? full : half)[base + __popc(m & ((1u << lane) - 1u))] = p;
+    }
+}
+static uint64_t* d_qr_lists = nullptr;              // [full | half], 2 x d_qr_cap
+static int* d_qr_cnt = nullptr;
+static uint64_t d_qr_cap = 0;
+static void qr_free() {
+    if (d_qr_lists) { cudaFree(d_qr_lists); d_qr_lists = nullptr; }
+    if (d_qr_cnt) { cudaFree(d_qr_cnt); d_qr_cnt = nullptr; }
+    d_qr_cap = 0;
 }
 
 // m = 2^MB for a range: the smallest 4*m + ceil(R/m) over MB = 8..10 (LOTR_NSIEVE_MB=8..11 forces it). A baby step
@@ -814,8 +954,12 @@ static int bsgs3_pick_mb(uint32_t range) {
     return best;
 }
 
+static uint64_t g_primes_tested = 0;                // the primes checked since init_gpu_sieve (the p/s rate)
+extern "C" uint64_t gpu_sieve_primes_tested(void) { return g_primes_tested; }
+
 extern "C" void init_gpu_sieve(size_t range_size, uint64_t max_primes_per_batch) {
     current_range_size = range_size;
+    g_primes_tested = 0;
     
     // Guard against double allocation
     if (d_is_candidate) cudaFree(d_is_candidate);
@@ -839,9 +983,10 @@ extern "C" void process_prime_batch_gpu_from_vram(uint32_t n, uint64_t k_start, 
     cudaMemcpy(&current_count, d_internal_prime_count, sizeof(int), cudaMemcpyDeviceToHost);
 
     if (current_count > 0) {
+        g_primes_tested += (uint64_t)current_count;
         int threads = 256;
         int blocks = (current_count + threads - 1) / threads;
-        
+
         SieveTimer _t_chk(g_t_check);
         check_proth_candidates_kernel_fast<<<blocks, threads>>>(d_is_candidate, d_internal_prime_batch, n, k_start, k_end, current_count);
         
@@ -935,7 +1080,8 @@ extern "C" void finalize_gpu_sieve(uint8_t* h_is_candidate) {
     if (d_internal_prime_count != nullptr) { cudaFree(d_internal_prime_count); d_internal_prime_count = nullptr; }
     if (d_vram_bit_mask != nullptr) { cudaFree(d_vram_bit_mask); d_vram_bit_mask = nullptr; }
     if (d_small_primes_vram != nullptr) { cudaFree(d_small_primes_vram); d_small_primes_vram = nullptr; }
-    
+    qr_free();
+
     // CRITICAL: reset the state for further tests in the same process
     current_allocated_window_size = 0; 
 }
@@ -949,6 +1095,7 @@ extern "C" void process_prime_batch_gpu_for_n_range(uint64_t k_val, uint32_t n_s
     cudaMemcpy(&current_count, d_internal_prime_count, sizeof(int), cudaMemcpyDeviceToHost);
 
     if (current_count > 0) {
+        g_primes_tested += (uint64_t)current_count;
         SieveTimer _t_chk(g_t_check);
         const uint32_t range = n_end - n_start + 1;
         // LOTR_NSIEVE_BSGS: 0 = the plain walk, 1 = baby-step giant-step v1, 2 = v2, unset/other = v3
@@ -956,24 +1103,53 @@ extern "C" void process_prime_batch_gpu_for_n_range(uint64_t k_val, uint32_t n_s
             const char* e = std::getenv("LOTR_NSIEVE_BSGS");
             return (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : (e && *e == '2') ? 2 : 3;
         }();
+        // LOTR_NSIEVE_QR=0: v3 without the quadratic residue filter (comparisons)
+        static const int qr = [] {
+            const char* e = std::getenv("LOTR_NSIEVE_QR");
+            return (e && *e == '0') ? 0 : 1;
+        }();
         if (bsgs_mode != 0 && range >= BSGS_MIN_RANGE) {
             const int mb = (bsgs_mode == 3) ? bsgs3_pick_mb(range) : 8;
             static bool told = false;                // --detail only
-            if (g_detail && !told) { std::printf("\n[SIEVE] N-range check: baby-step giant-step v%d, table %d per prime\n", bsgs_mode, 1 << mb); told = true; }
+            if (g_detail && !told) {
+                std::printf("\n[SIEVE] N-range check: baby-step giant-step v%d, table %d per prime%s\n", bsgs_mode, 1 << mb,
+                            bsgs_mode == 3 && qr ? ", quadratic residue filter" : "");
+                told = true;
+            }
             if (bsgs_mode == 1) {
                 const uint64_t blocks = ((uint64_t)current_count + BSGS_WARPS - 1) / BSGS_WARPS;
                 check_n_range_bsgs_kernel<<<(unsigned)blocks, BSGS_WARPS * 32>>>(d_is_candidate, d_internal_prime_batch, k_val, n_start, range, current_count);
             } else if (bsgs_mode == 2) {
                 const uint64_t blocks = ((uint64_t)current_count + BSGS2_WARPS - 1) / BSGS2_WARPS;
                 check_n_range_bsgs2_kernel<<<(unsigned)blocks, BSGS2_WARPS * 32>>>(d_is_candidate, d_internal_prime_batch, k_val, n_start, range, current_count);
-            } else {
+            } else if (qr) {                         // split into the full and the half list, then one launch each
                 const uint64_t cnt = (uint64_t)current_count;
-                switch (mb) {
-                case 8:  launch_bsgs3<8>(d_is_candidate, d_internal_prime_batch, k_val, n_start, range, cnt); break;
-                case 9:  launch_bsgs3<9>(d_is_candidate, d_internal_prime_batch, k_val, n_start, range, cnt); break;
-                case 10: launch_bsgs3<10>(d_is_candidate, d_internal_prime_batch, k_val, n_start, range, cnt); break;
-                default: launch_bsgs3<11>(d_is_candidate, d_internal_prime_batch, k_val, n_start, range, cnt); break;
+                if (cnt > d_qr_cap) {
+                    qr_free();
+                    if (cudaMalloc(&d_qr_lists, 2 * cnt * sizeof(uint64_t)) != cudaSuccess ||
+                        cudaMalloc(&d_qr_cnt, 2 * sizeof(int)) != cudaSuccess) {
+                        printf("\n[FATAL] the quadratic residue split: no VRAM for %llu primes\n", (unsigned long long)cnt);
+                        exit(1);
+                    }
+                    d_qr_cap = cnt;
                 }
+                uint64_t* d_full = d_qr_lists;
+                uint64_t* d_half = d_qr_lists + d_qr_cap;
+                cudaMemset(d_qr_cnt, 0, 2 * sizeof(int));
+                bsgs_qr_split_kernel<<<(unsigned)((cnt + 255) / 256), 256>>>(d_internal_prime_batch, cnt, k_val, d_full, d_half, d_qr_cnt);
+                int nc[2] = { 0, 0 };
+                cudaMemcpy(nc, d_qr_cnt, 2 * sizeof(int), cudaMemcpyDeviceToHost);
+                const int mb_half = bsgs3_pick_mb((range + 1) / 2);
+                static bool told2 = false;
+                if (g_detail && !told2) {
+                    std::printf("[SIEVE] quadratic residue split: %d full (m %d), %d half range (m %d) of %d primes\n",
+                                nc[0], 1 << mb, nc[1], 1 << mb_half, current_count);
+                    told2 = true;
+                }
+                launch_bsgs3_mb(mb, d_is_candidate, d_full, k_val, n_start, range, (uint64_t)nc[0], 1);
+                launch_bsgs3_mb(mb_half, d_is_candidate, d_half, k_val, n_start, range, (uint64_t)nc[1], 1);
+            } else {
+                launch_bsgs3_mb(mb, d_is_candidate, d_internal_prime_batch, k_val, n_start, range, (uint64_t)current_count, 0);
             }
         } else {
             int threads = 256;

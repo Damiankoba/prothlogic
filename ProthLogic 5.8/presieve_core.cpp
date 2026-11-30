@@ -10,6 +10,25 @@
 #include <iostream>
 #include <fstream>
 #include <string>
+#include <chrono>
+#include <cstdio>
+
+// The sieve rate: the primes checked (gpu_sieve_primes_tested: every prime of the batches, from window generation to the
+// check) per second of the whole sieve loop
+static double sieve_secs(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+static void sieve_progress(const char* tag, uint64_t p, std::chrono::steady_clock::time_point t0) {
+    const double s = sieve_secs(t0);
+    std::printf("\r[%s] Processed to P = %llu... (%.2f M p/s)", tag, (unsigned long long)p,
+                s > 0 ? (double)gpu_sieve_primes_tested() / s / 1e6 : 0.0);
+    std::fflush(stdout);
+}
+static void sieve_rate_done(std::chrono::steady_clock::time_point t0) {
+    const double s = sieve_secs(t0);
+    const uint64_t np = gpu_sieve_primes_tested();
+    std::printf("[RATE] %llu primes checked in %.1f s = %.2f M p/s\n", (unsigned long long)np, s, s > 0 ? (double)np / s / 1e6 : 0.0);
+}
 
 // =========================================================================
 // FULL SIEVE (ZERO-COPY OFFLOAD)
@@ -44,7 +63,7 @@ std::vector<uint64_t> execute_full_streaming_sieve(
     init_gpu_sieve(range_size, MAX_BATCH);;
     load_small_primes_to_gpu(small_primes.data(), small_primes.size());
     std::cout << "Starting ZCSieve GPU for Pmax=" << pmax << "..." << std::endl;
-    
+    const auto t_rate = std::chrono::steady_clock::now();
 
     for (uint64_t window_start = 0; window_start <= pmax; window_start += WINDOW_SIZE) {
 
@@ -65,14 +84,15 @@ std::vector<uint64_t> execute_full_streaming_sieve(
         // (a lower threshold of 25M lost the ends of windows).
         if (current_batch_size >= 100000000 || window_start + WINDOW_SIZE > pmax) {
             process_prime_batch_gpu_from_vram(n_pow2, k_start, k_end_inclusive);
-            std::cout << "\r[STREAM] Processed to P = " << std::min<uint64_t>(window_start + current_window_size, pmax) << "..." << std::flush;
+            sieve_progress("STREAM", std::min<uint64_t>(window_start + current_window_size, pmax), t_rate);
         }
     }
 
-    
+
     flush_prime_batch_gpu_from_vram(n_pow2, k_start, k_end_inclusive);
 
     std::cout << "\n[STREAM] Candidate screening has been completed!" << std::endl;
+    sieve_rate_done(t_rate);
 
     
     std::vector<uint8_t> h_is_candidate(range_size);
@@ -219,6 +239,7 @@ std::vector<uint32_t> execute_n_range_streaming_sieve(
               << pstart << " to Pmax=" << pmax << "..." << std::endl;
 
     uint64_t current_pstart = (pstart % 2 == 0) ? pstart : pstart - 1;
+    const auto t_rate = std::chrono::steady_clock::now();
 
     for (uint64_t window_start = current_pstart; window_start <= pmax; window_start += WINDOW_SIZE) {
 
@@ -238,13 +259,14 @@ std::vector<uint32_t> execute_n_range_streaming_sieve(
         // Flush the batch when the buffer approaches its limit or PMAX has been reached.
         if (current_batch_size >= 100000000 || window_start + WINDOW_SIZE > pmax) {
             process_prime_batch_gpu_for_n_range(k_val, n_start, n_end_inclusive);
-            std::cout << "\r[STREAM] Processed to P = " << std::min<uint64_t>(window_start + current_window_size, pmax) << "..." << std::flush;
+            sieve_progress("STREAM", std::min<uint64_t>(window_start + current_window_size, pmax), t_rate);
         }
     }
 
     flush_prime_batch_gpu_for_n_range(k_val, n_start, n_end_inclusive);
 
     std::cout << "\n[STREAM] N-Range screening has been completed!" << std::endl;
+    sieve_rate_done(t_rate);
 
     std::vector<uint8_t> h_is_candidate(range_size);
     finalize_gpu_sieve(h_is_candidate.data());

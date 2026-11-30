@@ -73,7 +73,7 @@ struct HybEngine {
     cudaAccessPolicyWindow l2w{};
     bool l2on = false;
     // the wide digits (LOTR_GPU_WIDE=7 (the worst case) / 6 (statistical, GEC as the guard)): ~80-bit digits in 16 B
-    // (lo, hi), half the L of the 40-bit plan and 6-7 primes; k_hblock11 (2048) or k_hblock16, the column pass at 2^21,
+    // (lo, hi), half the L of the 40-bit plan and 5-7 primes; k_hblock11 (2048) or k_hblock16, the column pass at 2^21,
     // k_hcrtW (w in 4 words, the CRT of hcrtf). crtf: the CRT of hcrtf in k_hcrtE (LOTR_GPU_CRTF=1)
     int wide = 0;
     bool crtf = false;
@@ -1642,6 +1642,16 @@ uint64_t hinvm(uint64_t a, uint64_t m) {   // a^-1 mod m (gcd 1), m < 2^62
 // part too: H is chosen so that (H-1) Bm >= sum - B), so |cur| < (H + 2) 2^(d+B) <= 2^(d+B+3.4) < 2^127 for
 // d + B <= 120 (H <= 8). WIDE 7 goes through its bench (values compared with the other engine) and the GEC.
 // Example: a 35-bit k (Voyager) keeps 2^15 complex x 7 up to n = 5308381 (81-bit digits) instead of 4915165.
+// WIDE 7 = the worst-case rule, with 5, 6 or 7 primes (k_hcrtW and the transforms take any NP; hcrtf exact up to
+// |w| < 0.49 P, the rule keeps |w| < P/4)
+int hyb_wnp() {   // LOTR_GPU_WNP=5/6/7: WIDE 7 with exactly that many primes; 0 = the cheapest
+    static const int v = [] {
+        const char* e = std::getenv("LOTR_GPU_WNP");
+        const int x = e ? std::atoi(e) : 0;
+        return x >= 5 && x <= 7 ? x : 0;
+    }();
+    return v;
+}
 bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
     const int d = 64 - __builtin_clzll(k);
     const uint64_t nd = (uint64_t)n + d;
@@ -1656,23 +1666,28 @@ bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
         for (uint32_t p : HYB_PRIMES)
             if (__builtin_ctzll((uint64_t)p + 1) >= lg && k % p != 0 && pw(k % p, (p - 1) / 2, p) == 1) ps.push_back(p);
         if (wide) {
-            if ((int)ps.size() < wide) continue;
-            double sum = 0;
-            for (int i = 0; i < wide; ++i) sum += std::log2((double)ps[i]);
-            const int H = std::max(2, (int)std::ceil((sum - B) / Bm) + 1);
-            if (H > 8) continue;
-            const double D = std::ldexp(1.0, B - 1) + 1, Dt = (3.0 * H + 2) * std::ldexp(1.0, B) + std::ldexp(1.0, B + 1);
-            // WIDE 7 (the worst case, only through its bench) up to Dt < 2^112 (hredc2 takes |v| < 2^115; the i128 of k_hcrtW:
-            // B <= 96, d + B <= 120 above); WIDE 6 (the automatic plans, no bench) keeps Dt < 2^84 and d + B <= 110
-            if (Dt >= std::ldexp(1.0, wide == 7 ? 112 : 84)) continue;
-            const double wb = (d + 2) + std::log2((double)(L - 2) * D * D + 2 * D * Dt + Dt * Dt);
-            const bool ok = wide == 6 ? (d + 2) + 2.0 * (B - 1) + 0.5 * lg + 3 + 4 < sum - 1 : wb + 1 < sum - 0.01;
-            const double cost = (double)wide * L;
-            if (ok && cost < best) {
-                best = cost;
-                h.lgL = lg; h.lgM = lg - 1; h.np = wide; h.B = B; h.Bm = Bm; h.H = H; h.d = d; h.nd = nd;
-                h.L = L; h.M = L >> 1; h.Dt = Dt; h.wide = wide;
-                for (int i = 0; i < wide; ++i) h.hp.p[i] = ps[i];
+            // WIDE 7 (the worst case): the cheapest of 5, 6 or 7 primes (just above a doubling of L the digits are only
+            // ~41 bits and 7 primes are too many: e.g. the 35-bit k at n 5.31-6.42M takes 2^16 x 5 instead of 2^16 x 7,
+            // 6.42-8.5M 2^16 x 6); LOTR_GPU_WNP=5/6/7 forces that count. WIDE 6 (statistical): 6 primes
+            const int wf = hyb_wnp(), lo = wide == 7 ? (wf ? wf : 5) : wide, hi = wide == 7 ? (wf ? wf : 7) : wide;
+            for (int np = lo; np <= hi && np <= (int)ps.size(); ++np) {
+                double sum = 0;
+                for (int i = 0; i < np; ++i) sum += std::log2((double)ps[i]);
+                const int H = std::max(2, (int)std::ceil((sum - B) / Bm) + 1);
+                if (H > 8) continue;
+                const double D = std::ldexp(1.0, B - 1) + 1, Dt = (3.0 * H + 2) * std::ldexp(1.0, B) + std::ldexp(1.0, B + 1);
+                // WIDE 7 (the worst case, only through its bench) up to Dt < 2^112 (hredc2 takes |v| < 2^115; the i128 of
+                // k_hcrtW: B <= 96, d + B <= 120 above); WIDE 6 (the automatic plans, no bench) keeps Dt < 2^84 and d + B <= 110
+                if (Dt >= std::ldexp(1.0, wide == 7 ? 112 : 84)) continue;
+                const double wb = (d + 2) + std::log2((double)(L - 2) * D * D + 2 * D * Dt + Dt * Dt);
+                const bool ok = wide == 6 ? (d + 2) + 2.0 * (B - 1) + 0.5 * lg + 3 + 4 < sum - 1 : wb + 1 < sum - 0.01;
+                const double cost = (double)np * L;
+                if (ok && cost < best) {
+                    best = cost;
+                    h.lgL = lg; h.lgM = lg - 1; h.np = np; h.B = B; h.Bm = Bm; h.H = H; h.d = d; h.nd = nd;
+                    h.L = L; h.M = L >> 1; h.Dt = Dt; h.wide = wide;
+                    for (int i = 0; i < np; ++i) h.hp.p[i] = ps[i];
+                }
             }
             continue;
         }
@@ -1735,7 +1750,7 @@ bool hyb_w7_cand(unsigned n, uint64_t k, const HybEngine& h, HybEngine& w, HybSh
     const char* wb = std::getenv("LOTR_GPU_WIDEBENCH");
     if ((wb && *wb == '0') || h.wide == 7 || h.nd < 3321925) return false;   // 3321925 bits ~ 1 000 000 digits
     if (!hyb_plan_w(n, k, w, 7) || (size_t)w.np * w.M >= (size_t)h.np * h.M) return false;
-    key = HybShape{ h.lgM, h.np, h.wide, w.lgM };
+    key = HybShape{ h.lgM, h.np, h.wide, w.lgM * 16 + w.np };
     return true;
 }
 int hyb_w7_get(const HybShape& key) {   // -1: not benched yet
@@ -1752,8 +1767,8 @@ bool cls_w7_cand(unsigned n, uint64_t k, int lgL, int np, HybEngine& w, HybShape
     const char* wb = std::getenv("LOTR_GPU_WIDEBENCH");
     const char* hy = std::getenv("LOTR_GPU_HYB");
     if ((wb && *wb == '0') || (hy && *hy == '0') || std::getenv("LOTR_GPU_WIDE")) return false;
-    if (!hyb_plan_w(n, k, w, 7) || w.lgM < 14 || (size_t)7 * w.M * 8 >= ((size_t)np << lgL) * 4) return false;
-    key = HybShape{ lgL, np, -1, w.lgM };
+    if (!hyb_plan_w(n, k, w, 7) || w.lgM < 14 || (size_t)w.np * w.M * 8 >= ((size_t)np << lgL) * 4) return false;
+    key = HybShape{ lgL, np, -1, w.lgM * 16 + w.np };
     return true;
 }
 
@@ -2143,10 +2158,10 @@ GpuEngine* hyb_w7_duel(GpuEngine* ga, const std::string& info_a, const std::stri
     const bool use7 = same && tb < ta * 0.99;
     char buf[320];
     if (gb && why.empty())
-        std::snprintf(buf, sizeof(buf), "%s %.4f ms/iter vs WIDE 7 2^%d x 7 %.4f ms/iter (%+.1f%%), values equal",
-                      la.c_str(), ta * 1e3, w7.lgM, tb * 1e3, (tb / ta - 1) * 100);
+        std::snprintf(buf, sizeof(buf), "%s %.4f ms/iter vs WIDE 7 2^%d x %d %.4f ms/iter (%+.1f%%), values equal",
+                      la.c_str(), ta * 1e3, w7.lgM, w7.np, tb * 1e3, (tb / ta - 1) * 100);
     else
-        std::snprintf(buf, sizeof(buf), "WIDE 7 2^%d x 7 not usable (%s)", w7.lgM, why.c_str());
+        std::snprintf(buf, sizeof(buf), "WIDE 7 2^%d x %d not usable (%s)", w7.lgM, w7.np, why.c_str());
     std::printf("[GPU] WIDE 7 bench: %s -> %s (%.1f s)\n", buf, use7 ? "WIDE 7" : "automatic plan",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
     std::fflush(stdout);
@@ -2371,7 +2386,8 @@ template <int NP> void hcrtW_seg(GpuEngine* g, int64_t* out, cudaStream_t st, un
 }
 void hcrtW_seg_np(GpuEngine* g, int64_t* out, cudaStream_t st, unsigned ms0, unsigned mns) {
     if (g->hy->np == 7) hcrtW_seg<7>(g, out, st, ms0, mns);
-    else hcrtW_seg<6>(g, out, st, ms0, mns);
+    else if (g->hy->np == 6) hcrtW_seg<6>(g, out, st, ms0, mns);
+    else hcrtW_seg<5>(g, out, st, ms0, mns);
 }
 // LOTR_GPU_L2ORD=3 (512 rows): the inverse column pass and the CRT + carries in chunks of columns, so the CRT reads the
 // 7 primes from the L2 instead of DRAM: k_hcoli9 on the column groups of chunk c (all primes) in g->st, k_hcrtW of the
@@ -2430,14 +2446,15 @@ template <int NP, int MT> void hcrtE_np(GpuEngine* g, int64_t* out, int x) {
     else if (x == 6) hcrtE_l<NP, 6, MT>(g, out);
     else hcrtE_l<NP, 5, MT>(g, out);
 }
-// 6 (UC) after k_hcoli (the column pass), else 7 with the table uf, else 5 (UB); the wide digits: k_hcrtW, 6 or 7 primes
+// 6 (UC) after k_hcoli (the column pass), else 7 with the table uf, else 5 (UB); the wide digits: k_hcrtW, 5, 6 or 7 primes
 void hcrtE(GpuEngine* g, int64_t* out) {
     HybEngine& h = *g->hy;
     const int x = h.col ? 6 : h.uf ? 7 : 5;
     if (h.wide) {
         const int um = x == 6 ? 3 : x == 7 ? 4 : 2;
         if (h.np == 7) { if (um == 3) hcrtW_l<7, 3>(g, out); else if (um == 4) hcrtW_l<7, 4>(g, out); else hcrtW_l<7, 2>(g, out); }
-        else { if (um == 3) hcrtW_l<6, 3>(g, out); else if (um == 4) hcrtW_l<6, 4>(g, out); else hcrtW_l<6, 2>(g, out); }
+        else if (h.np == 6) { if (um == 3) hcrtW_l<6, 3>(g, out); else if (um == 4) hcrtW_l<6, 4>(g, out); else hcrtW_l<6, 2>(g, out); }
+        else { if (um == 3) hcrtW_l<5, 3>(g, out); else if (um == 4) hcrtW_l<5, 4>(g, out); else hcrtW_l<5, 2>(g, out); }
         return;
     }
     switch (h.np) {
@@ -2727,7 +2744,8 @@ void hyb_ceil(GpuEngine* g) {
             std::printf("    twiddles prefetched into the L2: colf9 without %.1f / with %.1f us; coli9 all primes %.1f / %.1f,"
                         " %d x 1 prime %.1f / %.1f us\n", f0t0, f0, ci[0], ci[1], h.np, cp[0], cp[1]);
             if (h.np == 7) hcrtw_parts<7>(g);
-            else hcrtw_parts<6>(g);
+            else if (h.np == 6) hcrtw_parts<6>(g);
+            else hcrtw_parts<5>(g);
             // the energy, sustained: what a square and every kernel costs in joules at the power limit
             if (!hnvml(g->device).ok) std::printf("    energy: NVML not available\n");
             else {

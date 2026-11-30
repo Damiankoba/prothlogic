@@ -35,4 +35,5 @@ void gpu_copy(GpuEngine* g, int dst, int src);
 void gpu_square(GpuEngine* g, int slot, unsigned count);   // count squarings in a row (queued, no wait)
 void gpu_mul(GpuEngine* g, int dst, int a, int b);         // dst = -k*a*b mod N (dst may be a or b)
 void gpu_sync(GpuEngine* g);                               // waits for the queued work (the thread sleeps, no spinning)
+void gpu_pace(GpuEngine* g);                               // waits for the work queued up to the previous gpu_pace (one batch stays queued)
 void gpu_poke(GpuEngine* g, int slot);                     // test: corrupts one digit (Gerbicz-Li injection)

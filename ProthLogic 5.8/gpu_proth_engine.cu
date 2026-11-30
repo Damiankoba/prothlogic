@@ -789,6 +789,8 @@ struct GpuEngine {
     bool fuse = false;                       // the last inverse radix-64 pass + CRT + E in k_dit64E
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr;
+    cudaEvent_t evp[2] = {};                 // gpu_pace: the marks of the last two calls (created at the first call)
+    int evpi = 0;
     uint32_t *a = nullptr, *b2 = nullptr, *tw = nullptr, *itw = nullptr;
     int64_t *E = nullptr, *qc = nullptr;
     int64_t* slot[GPU_SLOTS] = {};
@@ -940,6 +942,8 @@ void release(GpuEngine* g) {   // no throwing: also the cleanup after an error
     for (cudaEvent_t e : g->pev)
         if (e) cudaEventDestroy(e);
     if (g->ev) cudaEventDestroy(g->ev);
+    for (cudaEvent_t e : g->evp)
+        if (e) cudaEventDestroy(e);
     if (g->st) cudaStreamDestroy(g->st);
     mpz_clear(g->N);
     delete g;
@@ -1176,6 +1180,18 @@ void gpu_destroy(GpuEngine* g) {
 void gpu_sync(GpuEngine* g) {
     CK(cudaEventRecord(g->ev, g->st));
     CK(cudaEventSynchronize(g->ev));
+    CK(cudaGetLastError());
+}
+
+// a mark after the work queued so far, then the wait for the mark of the previous call: one batch of work stays
+// queued, so the card does not idle while the thread wakes up and queues the next one (gpu_sync after every batch of
+// L squarings: at n = 5.7M ~0.5 ms idle per batch = ~13 squarings)
+void gpu_pace(GpuEngine* g) {
+    for (cudaEvent_t& e : g->evp)
+        if (!e) CK(cudaEventCreateWithFlags(&e, cudaEventBlockingSync | cudaEventDisableTiming));
+    CK(cudaEventRecord(g->evp[g->evpi], g->st));
+    g->evpi ^= 1;
+    CK(cudaEventSynchronize(g->evp[g->evpi]));   // (never recorded yet: returns at once)
     CK(cudaGetLastError());
 }
 

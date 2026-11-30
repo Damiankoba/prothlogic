@@ -36,6 +36,9 @@ extern "C" {
     void process_prime_batch_gpu_for_n_range(uint64_t k_val, uint32_t n_start, uint32_t n_end);    
     void flush_prime_batch_gpu_for_n_range(uint64_t k_val, uint32_t n_start, uint32_t n_end);
     void set_gpu_sieve_mask(const uint8_t* h_mask, size_t size);
+
+    // the primes checked since init_gpu_sieve (k range and N range sieves): the p/s rate of presieve_core
+    uint64_t gpu_sieve_primes_tested(void);
 #ifdef __cplusplus
 }
 #endif

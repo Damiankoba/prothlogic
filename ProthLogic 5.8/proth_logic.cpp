@@ -649,7 +649,10 @@ static void report_result(uint64_t k, unsigned n, bool success, uint64_t low_lim
 // --- PROTH TEST ON THE CARD (--gpu) ---
 // The whole test of one candidate on the card (gpu_proth_engine.cu), as execute_proth_test_fft: the same quick gate,
 // base a, checkpoint file (the plain X: a test started on the CPU continues on the card and back), Gerbicz-Li segments
-// (64 first, then L = M = 256, the tail by a square root; LOTR_GEC_L / LOTR_GEC_OFF / LOTR_GEC_INJECT as on the CPU)
+// (64 first, then L = M = 512, the tail by a square root; LOTR_GEC_L / LOTR_GEC_OFF / LOTR_GEC_INJECT as on the CPU).
+// L 512 instead of the CPU's 256 (2026-11-29, 100M on the 5080, LOTR_GPU_SEGTIME): 1.1596 -> 1.1487 ms/iter (-0.94%) -
+// half the d products a squaring and the end of a segment (the check on the card + get, compare, checkpoint ~0.6-0.9 s)
+// on 4x the squarings; a checkpoint every ~5 min at 100M instead of ~76 s (a rollback loses up to that much)
 // and result lines / files (report_result). The NTT is exact: no Max Err, no switching of the FFT length.
 // Returns 1 = prime, 0 = not prime, -1 = the card failed (a CUDA error or 5 failed checks in a row; no result written,
 // the checkpoint kept): the caller hands the candidate to a CPU worker and stops the card; -2 = no NTT plan for this
@@ -704,7 +707,7 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
         mpz_export(buf.data(), nullptr, -1, 8, 0, 0, z.t);
     };
 
-    unsigned gec_L_main = 256;
+    unsigned gec_L_main = 512;
     if (const char* e = std::getenv("LOTR_GEC_L")) {
         const unsigned v = (unsigned)std::strtoul(e, nullptr, 10);
         if (v >= 1) gec_L_main = v;
@@ -805,9 +808,13 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
                 }
                 else gpu_square(g, GPU_X, L);
                 if (!gec_off && j + 1 < M) gpu_mul(g, GPU_D, GPU_D, GPU_X);
-                gpu_sync(g);   // the thread sleeps here; it also paces the queue of the card
-                progress_tick((unsigned)(it0 + L));
+                // the thread sleeps here until the PREVIOUS batch is done (gpu_pace: this one stays queued, the card does
+                // not idle between the batches - a gpu_sync here cost ~13 squarings a batch at n = 5.7M); the progress
+                // counts the batches done
+                gpu_pace(g);
+                progress_tick((unsigned)it0);
             }
+            if (seg_time) gpu_sync(g);   // (the time of the squarings without the last batch still running)
 
             // Gerbicz-Li: v_0 * d^(2^L) == d * v_M (mod N); values compared after the reduction mod N on the host
             const auto t_seg_sq = clock::now();

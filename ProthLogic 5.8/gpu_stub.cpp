@@ -27,6 +27,7 @@ void gpu_copy(GpuEngine*, int, int) { throw std::runtime_error("no GPU part"); }
 void gpu_square(GpuEngine*, int, unsigned) { throw std::runtime_error("no GPU part"); }
 void gpu_mul(GpuEngine*, int, int, int) { throw std::runtime_error("no GPU part"); }
 void gpu_sync(GpuEngine*) { throw std::runtime_error("no GPU part"); }
+void gpu_pace(GpuEngine*) { throw std::runtime_error("no GPU part"); }
 void gpu_poke(GpuEngine*, int) { throw std::runtime_error("no GPU part"); }
 
 [[noreturn]] static void no_gpu() {
@@ -51,6 +52,7 @@ void flush_sparse_prime_batch_gpu_from_vram(uint32_t) { no_gpu(); }
 void process_prime_batch_gpu_for_n_range(uint64_t, uint32_t, uint32_t) { no_gpu(); }
 void flush_prime_batch_gpu_for_n_range(uint64_t, uint32_t, uint32_t) { no_gpu(); }
 void set_gpu_sieve_mask(const uint8_t*, size_t) { no_gpu(); }
+uint64_t gpu_sieve_primes_tested(void) { return 0; }
 }
 
 #endif
