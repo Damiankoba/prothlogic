@@ -76,9 +76,14 @@ There are five ways to give the candidates.
 |---|---|
 | `"K*2^N+1"` | one number, written the usual way, e.g. `./prothlogic "25902068371*2^4000168+1"` |
 | `--n N --k K` | the same number, given by its parts |
-| `--n N --k-start A --k-end B` | fixed n, every k from A to B (sieved first) |
-| `--k K --n-start A --n-end B` | fixed k, every n from A to B (sieved first) |
+| `--n N --k A-B` | fixed n, every k from A to B (sieved first) |
+| `--k K --n A-B` | fixed k, every n from A to B (sieved first) |
 | `--in-file file.txt` | the candidates listed in a file |
+
+`--k` and `--n` take one value or a range `A-B`, for example `--k 43 --n 5000000-20000000`. Numbers can be
+written in full or in the short form: `--n 5e6-2e7` is the same range. One of the two must be a single value;
+for any other set of pairs use a file. The older form `--k-start A --k-end B` and `--n-start A --n-end B`
+still works.
 
 The written form also accepts `2^N+1` (k = 1) and spaces inside quotes (`"3 * 2^100 + 1"`).
 Put the number in quotes, otherwise the shell may treat `*` as a file pattern. An even k is moved
@@ -142,7 +147,7 @@ sieve depth `--pmax`. Removed candidates are certainly composite, so they never 
 | `--pstart P` | start at P instead of the beginning: sieves an existing file deeper |
 | `--sieve-only` | sieve and stop, test nothing |
 | `--out-sieve file.txt` | write the surviving candidates to this file (ABC format, with `// Sieved to P`) |
-| `--sparse-sieve` | with `--in-file` and `--n`: sieve only the k values in the file |
+| `--sparse-sieve` | with `--in-file` and `--n`: sieve only the k values in the file; a file with several k and several n (without `--n`) is sieved in one pass for all its n |
 
 `--pmax` and `--pstart` accept a whole number (`10000000000000`) or the short form (`1e13`, `2.5e12`).
 
@@ -152,7 +157,7 @@ sieve depth `--pmax`. Removed candidates are certainly composite, so they never 
 
 ```bash
 # Sieve k = 25902068371 for n from 4,000,000 to 5,000,000 up to 10^13 and save the survivors
-./prothlogic --k 25902068371 --n-start 4000000 --n-end 5000000 \
+./prothlogic --k 25902068371 --n 4000000-5000000 \
              --pmax 1e13 --sieve-only --out-sieve list_p1e13.txt
 
 # Sieve the same list deeper, from 10^13 to 3·10^13
@@ -160,7 +165,7 @@ sieve depth `--pmax`. Removed candidates are certainly composite, so they never 
              --sieve-only --out-sieve list_p3e13.txt
 
 # Sieve a range of k for one n
-./prothlogic --n 3321928 --k-start 1 --k-end 1000000 --pmax 1e12 \
+./prothlogic --n 3321928 --k 1-1000000 --pmax 1e12 \
              --sieve-only --out-sieve n3321928.txt
 ```
 
@@ -169,6 +174,26 @@ sieve depth `--pmax`. Removed candidates are certainly composite, so they never 
 Sieve deeper while the sieve removes candidates faster than the tests would finish them.
 A simple rule: run the sieve for a while and look at how many candidates it removes per hour.
 If that is more than the number of candidates you can test per hour, keep sieving.
+
+### P-1 factoring
+
+For very large candidates (millions of digits) a P-1 run on the card can find a factor that the sieve
+cannot reach: a factor p is found when p − 1 is made of small primes (up to B1, plus one up to B2).
+It takes a few percent of the test time and needs the card (`--gpu` or `--gpu-only`).
+
+| Option | Meaning |
+|---|---|
+| `--pm1 B1` | P-1 before every test, stage 1 bound B1 (e.g. `1e6`) |
+| `--pm1-b2 B2` | stage 2 bound (default 30 × B1) |
+| `--pm1-only` | only P-1, no tests: a factor goes to `composite.txt`, a candidate without one to `pm1_done.txt` |
+
+```bash
+# P-1 on a whole list first; then test the candidates without a factor (pm1_done.txt)
+./prothlogic --in-file list_p1e13.txt --pm1 1e6 --pm1-only
+```
+
+A candidate already in `pm1_done.txt` with the same bounds is skipped. P-1 writes its own checkpoint
+(`pm1_k*_n*.bin`, every 5 minutes) and resumes from it.
 
 ---
 

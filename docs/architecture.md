@@ -218,6 +218,18 @@ For large numbers the hybrid engine can use digits of about 80 bits with 6 or 7 
 with 3 or 4. The transform is then half as long again. With 7 primes the bound holds for the worst case.
 With 6 primes it holds for the typical size of the coefficients, and the Gerbicz–Li check guards the rest.
 
+### Mixed length
+
+The transform lengths need not be powers of two. For the largest sizes the 7-prime wide plan can also use the
+length 7·2¹⁹ digits (7·2¹⁸ complex values). For 100 million digits this means digits of about 91 bits at 7·2¹⁹
+instead of about 80 bits at 2²², so about 12.5% less data per squaring. The primes are the 31-bit primes
+c·7·2¹⁹ − 1, so that 7 divides p + 1 and GF(p²) has the roots of unity of order 7·2ᵉ; the block pass then has a
+radix-7 step (blocks of 3584 values).
+
+For some k the worst-case bound does not fit at this length, while the bound for the typical size of the
+coefficients still has a margin of 4 bits. Such a plan is marked *statistical*: the Gerbicz–Li check guards it, and
+two failed checks in a row rebuild the engine with a worst-case plan. `LOTR_GPU_MIX=0` turns the mixed length off.
+
 ### Structure of one squaring on the card
 
 For the largest sizes (for example 100 million digits, 2²¹ complex values × 7 primes) a squaring is four
@@ -271,7 +283,18 @@ so a fingerprint clash can never remove a candidate by mistake.
 
 The primes are split on the card into a "full range" list and a "half range" list, and each list gets its
 own launch with its own table size, so warps of one block do equal work. Together this halves the work per
-prime; the list of survivors is identical (`LOTR_NSIEVE_QR=0` turns the filter off for comparisons).
+prime; the list of survivors is identical.
+
+**Power residue filter.** The same idea works for every small prime power q^e that divides p − 1; ProthLogic
+uses 2, 4, 8, 16, 3, 9, 5 and 7. From k·2ⁿ ≡ −1 it follows that 2ⁿ·(−k) ≡ 1, and raising both sides to
+h = (p − 1)/q^e moves them into the subgroup of order q^e: aⁿ·c ≡ 1 with a = 2^h and c = (−k)^h. Either c is not
+a power of a (then no n exists and the prime is skipped), or n is fixed modulo the order of a (at most 16 values
+to try). The classes of all q are combined with the Chinese remainder theorem into n ≡ r (mod M), and the
+baby-step giant-step search runs only over n = n₀ + M·i, with the base 2^M. About 43% of the primes are skipped
+and the mean step M is about 26; the work per prime is about 1.5 to 2 times smaller than with the quadratic
+residue filter alone. The primes are grouped by M, and each group gets its own launch and table size.
+`LOTR_NSIEVE_QR=1` uses only the quadratic residue filter, `LOTR_NSIEVE_QR=0` no filter (for comparisons);
+the list of survivors is the same in all three cases.
 
 The primes themselves are produced on the card with a segmented sieve of Eratosthenes.
 

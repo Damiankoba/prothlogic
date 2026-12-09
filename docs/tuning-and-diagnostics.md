@@ -71,6 +71,7 @@ a small number on a large transform must give the same RES64 as on its normal on
 | `LOTR_GPU_WIDE=0` / `6` / `7` | automatic | wide digits: never / with 6 primes / with 7 primes |
 | `LOTR_GPU_WIDEBENCH=0` | on | do not compare the normal plan with the 7-prime wide plan; take the normal one |
 | `LOTR_GPU_TAKEOVER=0` | on | with `--gpu`: the card does not take over long tests from the CPU |
+| `LOTR_GPU_MIX=0` | on | no mixed length 7·2ᵖ: the wide plans only at powers of two |
 
 **What the GPU engines are.**
 The *classic* engine uses a zero-padded integer transform.
@@ -78,7 +79,9 @@ The *hybrid* engine needs no zero padding, so its transform is half as long; it 
 *Wide digits* put about twice as many bits in each digit and use 6 or 7 primes instead of 3 or 4.
 This moves less data and is faster for large numbers. The "7" plan proves the bound for the worst case; it
 uses 7 primes, or 5 or 6 when fewer are enough for that n and k (the cheapest is taken, `LOTR_GPU_WNP` forces
-a count). The "6" plan holds for typical values, and the error check stands guard.
+a count). The "6" plan holds for typical values, and the error check stands guard. For the largest numbers the
+"7" plan can also use the mixed length 7·2¹⁹ (about 12.5% less data, see
+[Architecture](architecture.md#mixed-length)).
 
 **What ProthLogic does by itself.** For a large number it times the normal plan against the 7-prime
 wide plan, checks that both give the same value, and keeps the faster one. You see a line like:
@@ -97,6 +100,7 @@ The Gerbicz–Li check verifies the squarings in blocks (see the User Guide, sec
 |---|---|---|
 | `LOTR_GEC_L=L` | 256 CPU, 512 GPU | block size: a block has L × L squarings (256 × 256 = 65,536; 512 × 512 = 262,144) |
 | `LOTR_GEC_INJECT=i` | off | flips one bit once, after squaring i: the check must find it and redo the block |
+| `LOTR_GEC_INJECT_TIMES=t` | 1 | with `LOTR_GEC_INJECT`: the error repeats in t runs of that block (t = 2 on a statistical plan shows the rebuild with the worst-case plan) |
 | `LOTR_GEC_OFF=1` | off | turns the check off. **For speed comparisons only, never for real tests** |
 
 **Block size.** A larger block costs a little less time per squaring, but a failed check repeats more work
@@ -126,6 +130,7 @@ These settings print extra lines. They are meant for finding out where the time 
 | `LOTR_GPU_PROFILE=1` | GPU | `[GPU PROFILE]` lines: time of each kernel of a squaring |
 | `LOTR_GPU_SEGTIME=1` | GPU | `[SEG]` lines: squarings vs. check vs. checkpoint in each block |
 | `LOTR_GPU_COLBENCH=1` | GPU | a detailed benchmark of every kernel when the engine starts |
+| `LOTR_GPU_ENERGY=s` | GPU | with `COLBENCH` on a mixed-length plan: energy of the square and of each kernel, s seconds each |
 | `LOTR_SIEVE_PROFILE=1` | sieve | time of each sieve stage |
 | `LOTR_KBENCH=1` | CPU | a microbenchmark of the CPU FFT kernels, then exit |
 | `LOTR_VERIFY_UNPACK=1` | CPU | every fast step is recomputed by a slow reference and compared |
@@ -157,6 +162,10 @@ For the wide-digit plans of large numbers it also measures energy through NVML: 
 This matters because a card that runs a long test usually sits at its power limit: there,
 **speed = power limit ÷ energy per squaring**. A change that saves energy makes the test faster,
 even if a short benchmark does not show it.
+
+On a mixed-length plan, `LOTR_GPU_ENERGY=s` adds longer energy lines (s seconds each; 10 is a good value,
+2 seconds do not heat the card up to its power limit): the square as the test runs it, each kernel, and the memory
+traffic and the arithmetic of the main kernels separately.
 
 ### Checking correctness
 
@@ -211,6 +220,15 @@ and all of them give the same results, only at a different speed.
 | `LOTR_GPU_CRTF=1` | off | a different reconstruction method (CRT) for normal digits |
 | `LOTR_GPU_L2P=MB` | off | keep part of the data pinned in the card's L2 cache (experiment) |
 | `LOTR_GPU_WNP=5/6/7` | cheapest | the 7-prime wide plan (proven bound) with exactly 5, 6 or 7 primes; by default the cheapest that keeps the bound |
+| `LOTR_GPU_B7=512` | 256 | mixed length: the block pass with 512 threads per block (2 blocks per SM) instead of 256 (3 per SM) |
+
+### P-1
+
+| Variable | Default | Switch |
+|---|---|---|
+| `LOTR_PM1_NOFUSE=1` | off | the products of P-1 as three separate steps instead of fused into the square (same values, slower) |
+| `LOTR_PM1_MAXBUF=n` | automatic | at most n stored transforms in stage 2 (less card memory, more work) |
+| `LOTR_PM1_VERIFY=1` | off | both stages recomputed with GMP and compared (small n only) |
 
 ### Sieve
 
@@ -218,4 +236,4 @@ and all of them give the same results, only at a different speed.
 |---|---|---|
 | `LOTR_NSIEVE_BSGS=0/1/2` | 3 | fixed-k sieve method: 0 simple walk, 1–3 baby-step giant-step versions |
 | `LOTR_NSIEVE_MB=8..11` | automatic | baby-step table size 2^MB |
-| `LOTR_NSIEVE_QR=0` | on | fixed-k sieve without the quadratic residue filter (about 1.6 times slower, same result) |
+| `LOTR_NSIEVE_QR=0` / `1` | power residue filter | fixed-k sieve: `0` without a filter, `1` only the quadratic residue filter (as in the first 5.8 release); the same result in all cases |
