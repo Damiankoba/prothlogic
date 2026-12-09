@@ -230,6 +230,21 @@ and all of them give the same results, only at a different speed.
 | `LOTR_PM1_MAXBUF=n` | automatic | at most n stored transforms in stage 2 (less card memory, more work) |
 | `LOTR_PM1_VERIFY=1` | off | both stages recomputed with GMP and compared (small n only) |
 
+### ECM
+
+| Variable | Default | Switch |
+|---|---|---|
+| `LOTR_ECM_VERIFY=1` | off | every curve recomputed with GMP (the same formulas) and compared (small n only) |
+| `LOTR_ECM_CK=s` | 300 | a checkpoint every s seconds (for resume tests) |
+
+### CPU sieve
+
+| Variable | Default | Switch |
+|---|---|---|
+| `LOTR_CPUSIEVE_REF=1` | off | after the sieve, a slow independent reference (primes only, a plain power for every n) over the same range, and the survivors compared (`equal` / `DIFFERENT`); `--pmax` at most 1e11 |
+| `LOTR_CPUSIEVE_PROF=1` | off | the sieve of the numbers m alone, without the modular powers (timing) |
+| `LOTR_CPUSIEVE_CK=s` | 300 | a checkpoint every s seconds (for resume tests) |
+
 ### Sieve
 
 | Variable | Default | Switch |

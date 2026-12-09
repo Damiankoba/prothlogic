@@ -138,7 +138,7 @@ candidate fits.
 
 ## 4. Sieving
 
-The sieve runs on the NVIDIA card. It removes every candidate that has a prime factor up to the
+The sieve runs on the NVIDIA card (or, for a list, on the CPU: see below). It removes every candidate that has a prime factor up to the
 sieve depth `--pmax`. Removed candidates are certainly composite, so they never need a test.
 
 | Option | Meaning |
@@ -150,6 +150,19 @@ sieve depth `--pmax`. Removed candidates are certainly composite, so they never 
 | `--sparse-sieve` | with `--in-file` and `--n`: sieve only the k values in the file; a file with several k and several n (without `--n`) is sieved in one pass for all its n |
 
 `--pmax` and `--pstart` accept a whole number (`10000000000000`) or the short form (`1e13`, `2.5e12`).
+
+### Sieving on the CPU
+
+`--sieve-cpu T` sieves a candidate file on T CPU threads (`0` = all but 2) and leaves the card free for tests.
+It is made for lists of very large candidates whose n values are close together (a span of at most 4096), sieved
+deeper than the GPU sieve went. `--pstart` must be at least 2²⁰ = 1048576 and larger than the largest k in the
+list (sieve below that on the card first). The threads run at the lowest priority, so a test on the same machine
+keeps its speed, and the sieve resumes from its checkpoint (`cpusieve_*.ck`) when started again.
+
+```bash
+./prothlogic --in-file big_p1e13.txt --pstart 1e13 --pmax 1e15 --sieve-only --sieve-cpu 30 \
+             --out-sieve big_p1e15.txt
+```
 
 **Important:** `--sieve-only` without `--out-sieve` saves nothing.
 
@@ -194,6 +207,22 @@ It takes a few percent of the test time and needs the card (`--gpu` or `--gpu-on
 
 A candidate already in `pm1_done.txt` with the same bounds is skipped. P-1 writes its own checkpoint
 (`pm1_k*_n*.bin`, every 5 minutes) and resumes from it.
+
+### ECM factoring
+
+ECM (the elliptic curve method) tries many curves; each curve is a new chance to find a factor, also one
+whose p − 1 is not smooth. It runs on the card after P-1.
+
+| Option | Meaning |
+|---|---|
+| `--ecm B1` | ECM before every test, stage 1 bound B1 (e.g. `11000`) |
+| `--ecm-b2 B2` | stage 2 bound (default 100 × B1) |
+| `--ecm-curves C` | number of curves (default 40) |
+| `--ecm-only` | only factoring (ECM, and P-1 if `--pm1` is given), no tests: the rest goes to `ecm_done.txt` |
+
+ECM is much more expensive than P-1: for numbers of tens of millions of digits, 40 curves with B1 = 11000 take
+several hours on one card. Whether it pays off depends on the size: compare the time of the curves with the time
+of a test multiplied by the chance to find a factor. Its checkpoint is `ecm_k*_n*.bin`.
 
 ---
 

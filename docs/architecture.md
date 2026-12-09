@@ -10,7 +10,7 @@ large numbers, and how the sieve works. It is meant for readers who want to unde
 3. [One Proth test](#3-one-proth-test)
 4. [The CPU engine](#4-the-cpu-engine)
 5. [The GPU engines](#5-the-gpu-engines)
-6. [The GPU sieve](#6-the-gpu-sieve)
+6. [Sieving and factoring](#6-sieving-and-factoring)
 7. [Running many tests: workers and the card](#7-running-many-tests-workers-and-the-card)
 8. [Glossary](#8-glossary)
 
@@ -24,12 +24,14 @@ Technical words are explained briefly in the [glossary](#8-glossary) at the end.
 command line (cli.cpp)
    │
    ├─ sieve on the GPU (presieve_core.cpp → gpu_engine.cu)      removes candidates with small factors
+   ├─ or sieve of a list on the CPU (cpu_sieve.cpp)             the same, deeper, while the card tests
    │
    └─ list of candidates
          │
          dispatch (dcore.cpp)                                    calibration, queue, workers, pinning
            ├─ CPU workers  → Proth test (proth_logic.cpp) → CPU engine (fft_engine.cpp, fft_pack_vbmi.cpp)
-           └─ card workers → Proth test (proth_logic.cpp) → GPU engine (gpu_proth_engine.cu, gpu_hybrid.cuh)
+           └─ card workers → [P-1 (pm1.cpp), ECM (ecm.cpp)] → Proth test (proth_logic.cpp)
+                                                              → GPU engine (gpu_proth_engine.cu, gpu_hybrid.cuh)
                                      │
                       result lines, primes.txt, composite.txt, checkpoints
 ```
@@ -59,6 +61,9 @@ This is why checkpoints and results are the same on both.
 | `gpu_hybrid.cuh` | the hybrid GPU engine (included by `gpu_proth_engine.cu`) |
 | `gpu_engine.cu` | the GPU sieve |
 | `presieve_core.cpp` | the sieve driver on the CPU side |
+| `cpu_sieve.cpp` | the sieve of a candidate list on CPU threads (`--sieve-cpu`) |
+| `pm1.cpp` | P-1 factoring on the card (`--pm1`) |
+| `ecm.cpp` | ECM factoring on the card (`--ecm`) |
 | `fft_stub.cpp`, `gpu_stub.cpp` | empty stand-ins for builds without the CPU engine or without CUDA |
 | `build.sh` | detects the hardware and builds |
 
@@ -255,7 +260,9 @@ A whole batch of squarings is recorded once as a CUDA Graph and replayed, so the
 
 ---
 
-## 6. The GPU sieve
+## 6. Sieving and factoring
+
+### The GPU sieve
 
 The sieve tries many primes p at once on the card. For each p it finds which candidates p divides.
 
@@ -297,6 +304,37 @@ residue filter alone. The primes are grouped by M, and each group gets its own l
 the list of survivors is the same in all three cases.
 
 The primes themselves are produced on the card with a segmented sieve of Eratosthenes.
+
+### The CPU sieve
+
+`--sieve-cpu T` sieves a candidate file on T CPU threads, with no card, so the CPU can sieve a list deeper while
+the card tests. It is meant for very large candidates with n close together (a span of at most 4096).
+
+The same condition as above, k ≡ −2⁻ⁿ (mod m), is checked for every odd m in [`--pstart`, `--pmax`) that has no
+factor below 2²⁰. Such an m need not be prime: a composite m that divides a candidate removes it just as well,
+and it saves the exact sieve of Eratosthenes at that size. The numbers m come from a segmented sieve (blocks that
+fit the L2 cache) with a precomputed pattern for 3·5·7·11·13. For each m, 2⁻ⁿ is one modular power in
+Montgomery form (a square per bit, a halving for a 1 bit) for the smallest n, and every next n is one halving;
+k = m − (2⁻ⁿ mod m) is then looked up in the sorted k values of that n. Four moduli run side by side, since their
+multiplications are independent. The threads run at the lowest priority, and a checkpoint (`cpusieve_*.ck`) is
+written every 5 minutes.
+
+### P-1 and ECM on the card
+
+For candidates of millions of digits, a factor beyond the reach of the sieve can still be found much faster
+than the test.
+
+- **P-1** (`pm1.cpp`): stage 1 computes x = 3^E with E the product of the prime powers up to B1, stage 2 covers
+  one more prime q = mD ± j up to B2 through the differences x^((mD)²) − x^(j²) (one product per pair of primes);
+  gcd(x − 1, N) and the gcd of the stage 2 product give the factor. A product costs
+  about one squaring, because the multiplication by a stored transform is fused into the squaring passes.
+- **ECM** (`ecm.cpp`): Montgomery curves with Suyama's parametrization (σ = 6, 7, ...), x-only arithmetic
+  (doubling and differential addition, the Montgomery ladder in stage 1, baby steps and giant steps in stage 2).
+  Each curve finds a factor p when the order of the curve mod p is smooth, so many curves give many chances.
+
+Both keep every value on the card in the scaled form of the engine (sums, differences and products keep it), so
+the gcd with N needs no conversion. The gcd runs on the CPU while the card goes on. Both write a checkpoint every
+5 minutes, and a value read back with digits out of their bounds sends the run back to the last checkpoint.
 
 ---
 
