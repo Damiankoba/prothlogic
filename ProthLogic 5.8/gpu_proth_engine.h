@@ -58,3 +58,9 @@ void gpu_mul_t(GpuEngine* g, int dst, int x, int tb);      // dst = -k*x*T[tb] m
 // the normal bound - one bit more than the worst case of the plan, far inside the typical size (P-1 only: an error
 // there can only lose a factor, a reported factor is always checked by division)
 void gpu_mul_td(GpuEngine* g, int dst, int x, int tg, int tb);
+// ECM (ecm.cpp): a combination of stored transforms into a slot (no forward transform here):
+// dst = -k * [(T[a] + sb*T[b]) * (T[c] + sd*T[d]) + se*T[e]*T[f]] mod N; b, d, e = -1: absent (f with e), sb, sd, se = +1 / -1.
+// The transforms are linear, so T[a] + T[b] is the transform of the sum: digits up to twice the bound, a product of two
+// sums 2 bits above the plan's digit products (far inside the typical size - the worst case is ~sqrt(L) above it; ECM
+// only: an error can only lose a factor, a reported factor is always checked by division)
+void gpu_tcomb(GpuEngine* g, int dst, int a, int sb, int b, int c, int sd, int d, int se, int e, int f);

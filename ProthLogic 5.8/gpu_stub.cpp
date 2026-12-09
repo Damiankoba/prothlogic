@@ -42,6 +42,7 @@ size_t gpu_free_bytes(GpuEngine*) { return 0; }
 void gpu_fwd(GpuEngine*, int, int) { throw std::runtime_error("no GPU part"); }
 void gpu_mul_t(GpuEngine*, int, int, int) { throw std::runtime_error("no GPU part"); }
 void gpu_mul_td(GpuEngine*, int, int, int, int) { throw std::runtime_error("no GPU part"); }
+void gpu_tcomb(GpuEngine*, int, int, int, int, int, int, int, int, int, int) { throw std::runtime_error("no GPU part"); }
 
 [[noreturn]] static void no_gpu() {
     std::fprintf(stderr, "[GPU] this binary was built without CUDA (no NVIDIA card / nvcc when build.sh ran): "

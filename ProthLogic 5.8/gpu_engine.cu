@@ -990,7 +990,7 @@ static void qr_free() {
 // c not in <a> -> no n at all, the prime is skipped; otherwise n == L (mod ord a), L found by trying the ord a <= 16
 // powers. The classes of all q combine (Chinese remainder theorem) into n == r (mod M), M | 5040, and the BSGS runs on
 // n = n0 + M i only (base 2^M). The powers once per prime: A = 2^h, C = (-k)^h with h = (p-1)/Q, Q = all q^e together,
-// then a = A^(Q/q^e), c = C^(Q/q^e) (small exponents). Model: scratchpad sim_reszty.py (~43% of the primes skipped, mean
+// then a = A^(Q/q^e), c = C^(Q/q^e) (small exponents). Model (~43% of the primes skipped, mean
 // stride ~26, ~1.5-2x less work than the quadratic residue filter) and model_res_bsgs.py (these kernels in Python,
 // Montgomery arithmetic included: 0 differences vs the plain walk). The primes go into buckets by floor(log2 M), so the
 // warps of one launch have similar work (lesson of the quadratic residue v1); each bucket its own launch and m.

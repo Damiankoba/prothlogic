@@ -13,6 +13,7 @@
 #include "log_config.h"
 #include "gpu_proth_engine.h"
 #include "pm1.h"
+#include "ecm.h"
 #include <algorithm>
 #include <iostream>
 #include <iomanip>
@@ -654,7 +655,7 @@ static void report_result(uint64_t k, unsigned n, bool success, uint64_t low_lim
 // The whole test of one candidate on the card (gpu_proth_engine.cu), as execute_proth_test_fft: the same quick gate,
 // base a, checkpoint file (the plain X: a test started on the CPU continues on the card and back), Gerbicz-Li segments
 // (64 first, then L = M = 512, the tail by a square root; LOTR_GEC_L / LOTR_GEC_OFF / LOTR_GEC_INJECT as on the CPU).
-// L 512 instead of the CPU's 256 (2026-11-29, 100M on the 5080, LOTR_GPU_SEGTIME): 1.1596 -> 1.1487 ms/iter (-0.94%) -
+// L 512 instead of the CPU's 256 (100M on the 5080, LOTR_GPU_SEGTIME): 1.1596 -> 1.1487 ms/iter (-0.94%) -
 // half the d products a squaring and the end of a segment (the check on the card + get, compare, checkpoint ~0.6-0.9 s)
 // on 4x the squarings; a checkpoint every ~5 min at 100M instead of ~76 s (a rollback loses up to that much)
 // and result lines / files (report_result). The NTT is exact: no Max Err, no switching of the FFT length.
@@ -750,7 +751,8 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
         // --pm1: P-1 first, on the same engine (pm1.cpp). Only before a test that is at most a quarter done: later the
         // part of the test it can save is smaller than its cost. A factor ends the candidate (composite.txt line).
         // --pm1-only: P-1 alone (whatever the test's progress), the card goes to the next candidate without a test.
-        if (pm1_enabled()) {
+        // --ecm: ECM after P-1 (ecm.cpp), the same rules (--ecm-only = the same factor mode).
+        if (pm1_enabled() || ecm_enabled()) {
             const bool only = pm1_only();
             if (only || recovered_i <= (uint64_t)(n - 1) / 4) {
                 // several candidates at once (batch line): only the factors and the warnings, the rest (also the
@@ -771,7 +773,7 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
                         std::lock_guard<std::mutex> lock(g_io_mutex);
                         print_live_line(s);
                     };
-                if (pm1_run_gpu(g, k, n, z.N, po) == 1) {
+                if ((pm1_enabled() && pm1_run_gpu(g, k, n, z.N, po) == 1) || (ecm_enabled() && ecm_run_gpu(g, k, n, z.N, po) == 1)) {
                     ++g_b_factors;
                     gpu_destroy(g);
                     g = nullptr;
@@ -788,7 +790,8 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
             else {
                 std::lock_guard<std::mutex> lock(g_io_mutex);
                 clear_live_line();
-                std::cout << "  [P-1] " << k << "*2^" << n << "+1: skipped, the test is already "
+                std::cout << "  [" << (pm1_enabled() ? (ecm_enabled() ? "P-1, ECM" : "P-1") : "ECM") << "] " << k << "*2^" << n
+                          << "+1: skipped, the test is already "
                           << (int)(100.0 * (double)recovered_i / (double)(n - 1)) << "% done" << std::endl;
             }
         }

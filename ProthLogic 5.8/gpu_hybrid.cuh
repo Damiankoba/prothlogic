@@ -244,14 +244,14 @@ __device__ __forceinline__ uint32_t hredc(int64_t d, uint32_t p, uint32_t pv, ui
 // with a' = hi, t = t0 (v >= 0) or a' = ~hi = -hi - 1, t = 2^52 - t0 (v < 0, t <= 2^52); a' = a 2^32 + b (a < 2^31),
 // c52 = 2^52, c84 = 2^84 mod p. One sum and one Montgomery reduction: S = t + b c52 + a c84 < 2^52 + 1.5 p 2^32
 // < 2 p 2^32; S >= p 2^32 -> S - p 2^32 (< p 2^32), REDC (S + m p < 2^64 as p < 2^31), the sign on the result (p - y).
-// No other constants than c52, c84 (the negated constants of the 12-04 version took 2 registers more in k_hcolf9: 8 B
+// No other constants than c52, c84 (negated constants took 2 registers more in k_hcolf9: 8 B
 // spill, +17 us). The same canonical value as three reductions (t0, b c52, a c84) and two additions, bit for bit
-// (scratchpad hredc3_check.py: 1199394 random and edge values). Digits of 84-96 bits (WIDE plans of 10-40M digits) need
+// (checked on 1199394 random and edge values). Digits of 84-96 bits (WIDE plans of 10-40M digits) need
 // the c84 part.
-// 12-06: the wide digits are stored as sign + magnitude split at bit 52 (hdig_enc: x = |v| mod 2^52 | sign << 63,
+// The wide digits are stored as sign + magnitude split at bit 52 (hdig_enc: x = |v| mod 2^52 | sign << 63,
 // y = |v| >> 52 < 2^63), written once by k_hcrtW / hyb_set, so the 7 packs of a digit (one per prime) no longer split
 // and negate it each: S = t + b c52 + a c84 with t = |v| mod 2^52, y = a 2^32 + b - the same bound and the same value
-// as before (scratchpad hredc_sm_check.py: 1773191 random and edge values, v / R mod p and the decoding)
+// as before (checked on 1773191 random and edge values: v / R mod p and the decoding)
 __host__ __device__ __forceinline__ void hdig_enc(i128 v, uint64_t& x, uint64_t& y) {
     const bool neg = v < 0;
     const u128 m = neg ? (u128)(-v) : (u128)v;
@@ -1191,7 +1191,7 @@ __device__ __forceinline__ unsigned hsw7(unsigned x) { return x ^ ((x >> 5) & 7)
 // 512 s + 8u + i (group gi = 64 s + u < 448), the layout MODE 2 / 3 / 4 read. NT threads: the radix-7 groups j < 512
 // and the radix-8 groups gi < 448 (7 x 64) in turn (j, gi = t, t + NT, ..). NT = 256 (default): 3 blocks per SM
 // (10752 values in flight, up to 85 registers); NT = 512 (LOTR_GPU_B7=512): 2 blocks per SM (7168 values in flight,
-// measured 12-03: block 335 us vs the 260 the data alone would take). 28 KB shared.
+// measured: block 335 us vs the 260 the data alone would take). 28 KB shared.
 // CM (COLBENCH only): 1 = the same loads, stores, shared traffic and barriers without the arithmetic
 template <int MODE, int NT = 256, int CM = 0> __global__ void __launch_bounds__(NT, NT == 256 ? 3 : 2) k_hblock7(uint2* a, const uint2* tw,
                                                                                                 const uint2* itw, int lgM,
@@ -1418,6 +1418,23 @@ __global__ void k_hpmuld(uint2* a, const uint2* x, const uint2* y, int lgM, int 
     const uint32_t p = hp->p[c];
     a[t] = cmul(a[t], csub(x[t], y[t], p), p, hp->pv[c]);
 }
+// ECM (hyb_tcomb): o = (A + sb B) (C + sd D) / R + se E F / R; B, D, E = null: absent (F with E)
+__global__ void k_hcomb(uint2* o, const uint2* A, const uint2* B, int sb, const uint2* C, const uint2* D, int sd, const uint2* E,
+                        const uint2* F, int se, int lgM, int np, const HP* hp) {
+    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x, M = hsz(lgM);
+    if (t >= (size_t)np * M) return;
+    const unsigned c = (unsigned)((lgM >> 8) ? t / M : t >> lgM);
+    const uint32_t p = hp->p[c], pv = hp->pv[c];
+    uint2 x = A[t], y = C[t];
+    if (B) x = sb > 0 ? cadd(x, B[t], p) : csub(x, B[t], p);
+    if (D) y = sd > 0 ? cadd(y, D[t], p) : csub(y, D[t], p);
+    uint2 r = cmul(x, y, p, pv);
+    if (E) {
+        const uint2 z = cmul(E[t], F[t], p, pv);
+        r = se > 0 ? cadd(r, z, p) : csub(r, z, p);
+    }
+    o[t] = r;
+}
 // unpack + CRT of complex position j (the unpack fused into the CRT): w_j (re) and w_(j+M) (im) = -k * c / a (untwist,
 // unweight, k / M and the R of the square; HUK tables), Garner over the np primes
 __device__ __forceinline__ uint32_t mhalf(uint32_t x, uint32_t p) { return (x + ((x & 1) ? p : 0)) >> 1; }   // x / 2 mod p
@@ -1490,7 +1507,7 @@ template <int NP, int UM = 2, bool GARNER = true> __device__ __forceinline__ voi
 // (c_i = (P/p_i)^-1 mod p_i), w = sum y_i P/p_i - k P with k = round(sum y_i / p_i): w comes centered. k in fixed point
 // 2^60 on the integer units (fi = round(2^60 / p_i), |fi - 2^60/p_i| <= 1/2: the error of the sum < NP 2^30 / 2^60
 // < 2^-27, exact up to |w| = (0.5 - 2^-27) P; sum < NP 2^60 < 2^63), not in double (FP64 at 1/64 of the rate on the
-// GeForce cards: 7 conversions + 7 FMA a value; scratchpad crtfix_check.py: 1146481 values up to 0.49 P, 0 differences).
+// GeForce cards: 7 conversions + 7 FMA a value; checked on 1146481 values up to 0.49 P, 0 differences).
 // 32 x 32 -> 64 products over NL words of 32 bits, P/p_i < 2^(31 (NP-1)): NQ words (the rest of the row only the
 // carry); x = w in 4 words of 64 bits (two's complement)
 template <int NP> __device__ __forceinline__ void hcrtf(const uint32_t* u, const HP* hp, const HF& F, uint64_t* x) {
@@ -3414,7 +3431,7 @@ void hyb_wbench(GpuEngine* g) {
             cudaFree(x);
     }
 }
-// COLBENCH, the fused column pass (narzedzia/projekt_2przejscia.md, step 3): its memory pattern alone. A tile = CG
+// COLBENCH, a fused column pass (one pass instead of the column pass and the CRT): its memory pattern alone. A tile = CG
 // columns x RW rows x np primes (all primes at once: the CRT needs them) in shared memory, loaded, then stored back
 // in place (a permuted shared read, garbage data), the L2 prefetch of the next tile as k_hcoli9; persistent blocks
 // (grid = SMs x blocks per SM). The array as np x RW rows x M / RW columns.
@@ -3510,7 +3527,7 @@ void hyb_bench(GpuEngine* g) {
         blk(k_hblock7<0, 512, 0>, 512); std::printf("\n");
         blk(k_hblock7<0, 512, 1>, 512); std::printf("  <- no arithmetic\n");
         // the column passes and the CRT: the kernel, the memory alone and the arithmetic alone (the budget of a fused
-        // column pass: its memory overlaps, its arithmetic adds up - narzedzia/projekt_2przejscia.md)
+        // column pass: its memory overlaps, its arithmetic adds up)
         const int np = h.np;
         const int64_t* d = g->slot[0];
         const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd % h.L, h.pwa, h.pwb };
@@ -3772,6 +3789,15 @@ void hyb_mul_td(GpuEngine* g, int dst, int x, const uint2* tg, const uint2* tb) 
     hyb_fwd(g, g->slot[x], h.a);
     hyb_block<1>(g, h.a);
     k_hpmuld<<<grid(h.M * h.np), 256, 0, g->st>>>(h.a, tg, tb, h.xM(), h.np, h.dhp);
+    hyb_block<2>(g, h.a);
+    hyb_invfin(g, g->slot[dst]);
+}
+// ECM: a combination of stored transforms (k_hcomb), then the inverse half of the block and the inverse transform with
+// the CRT and carries, as the unfused P-1 product (the path LOTR_PM1_NOFUSE=1 checked bit for bit)
+void hyb_tcomb(GpuEngine* g, int dst, const uint2* A, const uint2* B, int sb, const uint2* C, const uint2* D, int sd,
+               const uint2* E, const uint2* F, int se) {
+    HybEngine& h = *g->hy;
+    k_hcomb<<<grid(h.M * h.np), 256, 0, g->st>>>(h.a, A, B, sb, C, D, sd, E, F, se, h.xM(), h.np, h.dhp);
     hyb_block<2>(g, h.a);
     hyb_invfin(g, g->slot[dst]);
 }

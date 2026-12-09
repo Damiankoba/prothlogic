@@ -24,6 +24,7 @@
 #endif
 
 #include "presieve_core.h"
+#include "cpu_sieve.h"
 #include "task.h"
 #include "worker.h"
 #include "pipeline_proth.h"
@@ -33,6 +34,7 @@
 #include "fft_engine.h"
 #include "gpu_proth_engine.h"
 #include "pm1.h"
+#include "ecm.h"
 #include "checkpoint_manager.h"
 
 bool g_detail = false;
@@ -216,7 +218,11 @@ struct ProthOptions {
     bool multi_sieve = false;     // file_pairs sieved first (--sparse-sieve / --pstart / --sieve-only)
     uint64_t pm1_b1 = 0;          // --pm1 B1: P-1 before every test on the card (pm1.cpp); 0 = off
     uint64_t pm1_b2 = 0;          // --pm1-b2 B2 (0: 30 x B1)
-    bool pm1_only = false;        // --pm1-only: P-1 alone, no Proth tests (always on the card alone)
+    bool pm1_only = false;        // --pm1-only / --ecm-only: factoring alone (P-1 and / or ECM), no Proth tests (the card alone)
+    uint64_t ecm_b1 = 0;          // --ecm B1: ECM before every test on the card, after P-1 (ecm.cpp); 0 = off
+    uint64_t ecm_b2 = 0;          // --ecm-b2 B2 (0: 100 x B1)
+    unsigned ecm_curves = 0;      // --ecm-curves C (0: 40)
+    int sieve_cpu = -1;           // --sieve-cpu T: the list sieved on T CPU threads (0: all but 2), no card (cpu_sieve.cpp)
 };
 
 // --in-file without --n / --n-start: k and N come from the file (lines "k 2 n 1"). One N -> as --n N;
@@ -236,16 +242,16 @@ static bool detect_file_mode(ProthOptions& opt) {
         n_lo = std::min(n_lo, p.second);
         n_hi = std::max(n_hi, p.second);
     }
-    if (one_n) opt.n_pow2 = pairs[0].second;   // the header shows N / the N range
-    else if (one_k) {
+    if (one_n && opt.sieve_cpu < 0) opt.n_pow2 = pairs[0].second;   // the header shows N / the N range
+    else if (one_k && opt.sieve_cpu < 0) {
         opt.k_start = opt.k_end = pairs[0].first;
         opt.n_start = n_lo;
         opt.n_end = n_hi;
     }
     else {
         // several k and several N: every line its own test; with --sparse-sieve / --pstart / --sieve-only the pairs are
-        // sieved first, all N in one pass (execute_sparse_multi_streaming_sieve)
-        opt.multi_sieve = opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only;
+        // sieved first, all N in one pass (execute_sparse_multi_streaming_sieve; with --sieve-cpu any list, on the CPU)
+        opt.multi_sieve = opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only || opt.sieve_cpu >= 0;
         opt.file_pairs = std::move(pairs);
     }
     return true;
@@ -289,15 +295,7 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
     // N is 32-bit: a larger value was silently cut modulo 2^32 (--n 9073000000 tested 195*2^483065408+1)
     bool n_ok = true;
     std::string expr;                                   // a number written as K*2^N+1 (instead of --n / --k)
-    auto read_n =[&](const std::string& flag, const char* s) -> unsigned {
-        const unsigned long long v = std::stoull(s);
-        if (v > 0xFFFFFFFFull) {
-            std::cerr << "[ERROR] " << flag << " " << s << " is too large: N can be at most 4294967295\n";
-            n_ok = false;
-        }
-        return (unsigned)v;
-    };
-    // --pmax / --pstart: a whole number (5000000000) or the short form (5e9, 1e13, 2.5e12), converted exactly
+    // a whole number (5000000000) or the short form (5e9, 1e13, 2.5e12), converted exactly: --pmax, --pstart, --k, --n
     auto read_p = [&](const std::string& flag, const std::string& s) -> uint64_t {
         const size_t ep = s.find_first_of("eE");
         const std::string mant = s.substr(0, ep);
@@ -334,14 +332,49 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
         }
         return (uint64_t)v;
     };
+    auto read_n = [&](const std::string& flag, const std::string& s) -> unsigned {
+        const uint64_t v = read_p(flag, s);
+        if (v > 0xFFFFFFFFull) {
+            std::cerr << "[ERROR] " << flag << " " << s << " is too large: N can be at most 4294967295\n";
+            n_ok = false;
+        }
+        return (unsigned)v;
+    };
+    // --k / --n: one value (43, 5e6) or a range A-B (1-1000, 5000000-20000000, 5e6-2e7); lo = A, hi = B
+    // (hi = lo for one value). Returns true for a range of more than one value.
+    auto read_range = [&](const std::string& flag, const std::string& s, uint64_t& lo, uint64_t& hi) -> bool {
+        const size_t dash = s.find('-', 1);
+        lo = read_p(flag, s.substr(0, dash));
+        hi = dash == std::string::npos ? lo : read_p(flag, s.substr(dash + 1));
+        if (n_ok && (lo == 0 || hi < lo)) {
+            std::cerr << "[ERROR] " << flag << " " << s << ": expected a value or a range A-B with 0 < A <= B\n";
+            n_ok = false;
+        }
+        return n_ok && hi > lo;
+    };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--n" && i + 1 < argc) opt.n_pow2 = read_n(arg, argv[++i]);
-        else if (arg == "--n-start" && i + 1 < argc) opt.n_start = read_n(arg, argv[++i]);
+        if (arg == "--n" && i + 1 < argc) {        // one N, or A-B: fixed k, every N from A to B
+            const std::string s = argv[++i];
+            uint64_t lo = 0, hi = 0;
+            const bool range = read_range(arg, s, lo, hi);
+            if (n_ok && hi > 0xFFFFFFFFull) {
+                std::cerr << "[ERROR] " << arg << " " << s << " is too large: N can be at most 4294967295\n";
+                n_ok = false;
+            }
+            if (range) { opt.n_start = (unsigned)lo; opt.n_end = (unsigned)hi; opt.n_pow2 = 0; }
+            else opt.n_pow2 = (unsigned)lo;
+        }
+        else if (arg == "--k" && i + 1 < argc) {   // one k, or A-B: fixed N, every k from A to B
+            uint64_t lo = 0, hi = 0;
+            read_range(arg, argv[++i], lo, hi);
+            opt.k_start = lo;
+            opt.k_end = hi;
+        }
+        else if (arg == "--n-start" && i + 1 < argc) opt.n_start = read_n(arg, argv[++i]);   // the older form
         else if (arg == "--n-end" && i + 1 < argc) opt.n_end = read_n(arg, argv[++i]);
-        else if (arg == "--k-start" && i + 1 < argc) opt.k_start = std::stoull(argv[++i]);
-        else if (arg == "--k-end" && i + 1 < argc) opt.k_end = std::stoull(argv[++i]);
-        else if (arg == "--k" && i + 1 < argc) opt.k_start = opt.k_end = std::stoull(argv[++i]);   // one k
+        else if (arg == "--k-start" && i + 1 < argc) opt.k_start = read_p(arg, argv[++i]);
+        else if (arg == "--k-end" && i + 1 < argc) opt.k_end = read_p(arg, argv[++i]);
         else if (arg == "--pmax" && i + 1 < argc) opt.pmax = read_p(arg, argv[++i]);
         else if (arg == "--pstart" && i + 1 < argc) opt.pstart = read_p(arg, argv[++i]);
         else if (arg == "--workers" && i + 1 < argc) workers = std::stoi(argv[++i]);           // candidates tested at once
@@ -353,6 +386,7 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
         else if (arg == "--in-file" && i + 1 < argc) opt.in_file = argv[++i];
         else if (arg == "--sieve-only") opt.sieve_only = true;
         else if (arg == "--sparse-sieve") opt.sparse_sieve = true;
+        else if (arg == "--sieve-cpu" && i + 1 < argc) opt.sieve_cpu = std::max(0, std::stoi(argv[++i]));
         else if (arg == "--detail") opt.detail = true;
         else if (arg == "--tune") opt.tune = true;
         else if (arg == "--tune-all") { opt.tune = true; opt.tune_all = true; }
@@ -363,6 +397,10 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
         else if (arg == "--pm1" && i + 1 < argc) opt.pm1_b1 = read_p(arg, argv[++i]);
         else if (arg == "--pm1-b2" && i + 1 < argc) opt.pm1_b2 = read_p(arg, argv[++i]);
         else if (arg == "--pm1-only") opt.pm1_only = true;
+        else if (arg == "--ecm" && i + 1 < argc) opt.ecm_b1 = read_p(arg, argv[++i]);
+        else if (arg == "--ecm-b2" && i + 1 < argc) opt.ecm_b2 = read_p(arg, argv[++i]);
+        else if (arg == "--ecm-curves" && i + 1 < argc) opt.ecm_curves = (unsigned)std::min<uint64_t>(read_p(arg, argv[++i]), 1000000);
+        else if (arg == "--ecm-only") opt.pm1_only = true;   // (the same factor mode as --pm1-only)
         else if (!arg.empty() && arg[0] != '-') {      // the number itself, e.g. 25902068371*2^4000168+1
             if (!expr.empty()) {
                 std::cerr << "[ERROR] Only one number can be given this way (" << expr << ", " << arg
@@ -373,12 +411,29 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
         }
     }
     if (!n_ok) return false;
+    if (opt.sieve_cpu >= 0 && opt.in_file.empty()) {
+        std::cerr << "[ERROR] --sieve-cpu T sieves a list: --in-file list.txt --pstart P0 --pmax P1 --sieve-cpu T\n";
+        return false;
+    }
     if (opt.pm1_only) {
-        if (opt.pm1_b1 == 0) {
-            std::cerr << "[ERROR] --pm1-only needs the bounds: e.g. --pm1-only --pm1 1e6\n";
+        if (opt.pm1_b1 == 0 && opt.ecm_b1 == 0) {
+            std::cerr << "[ERROR] --pm1-only / --ecm-only need the bounds: e.g. --pm1-only --pm1 1e6, --ecm-only --ecm 11000\n";
             return false;
         }
-        opt.gpu = opt.gpu_only = true;   // (P-1 runs on the card; no CPU workers, they would run Proth tests)
+        opt.gpu = opt.gpu_only = true;   // (P-1 and ECM run on the card; no CPU workers, they would run Proth tests)
+    }
+    if (opt.ecm_b1 != 0 || opt.ecm_b2 != 0 || opt.ecm_curves != 0) {
+        if (opt.ecm_b1 < 1000 || opt.ecm_b1 > 1000000000ull || opt.ecm_b2 > 1000000000000ull) {
+            std::cerr << "[ERROR] --ecm B1: 1000 <= B1 <= 1e9 (e.g. --ecm 11000), --ecm-b2 B2 <= 1e12 (default 100 x B1), "
+                         "--ecm-curves C (default 40)\n";
+            return false;
+        }
+#ifndef LOTR_GPU_ONLY
+        if (!opt.gpu) {
+            std::cerr << "[ERROR] --ecm runs on the card: add --gpu or --gpu-only\n";
+            return false;
+        }
+#endif
     }
     if (opt.pm1_b1 != 0 || opt.pm1_b2 != 0) {
         if (opt.pm1_b1 < 100 || opt.pm1_b1 > 4000000000ull || opt.pm1_b2 > 1000000000000ull) {
@@ -452,7 +507,7 @@ static int run_proth(const ProthOptions& opt) {
     std::cout << "\n  ProthLogic 5.8 & GPUsieve" << std::endl;
 #endif
     // P-1 alone (factor mode): its own header, the bench lines of the card only with --detail
-    const bool factor_mode = opt.pm1_only && opt.pm1_b1;
+    const bool factor_mode = opt.pm1_only && (opt.pm1_b1 || opt.ecm_b1);
     if (factor_mode) {
         std::cout << "  FACTOR MODE on GPU" << std::endl;
         gpu_set_quiet_bench(!opt.detail);
@@ -490,8 +545,20 @@ static int run_proth(const ProthOptions& opt) {
         else
             std::cout << "  P-1 before every test on the card: B1=" << pm1_b1() << ", B2=" << pm1_b2() << std::endl;
     }
+    pm1_set_only(opt.pm1_only);   // (also with ECM alone)
+    if (opt.ecm_b1) {
+        ecm_set(opt.ecm_b1, opt.ecm_b2, opt.ecm_curves);
+        if (opt.pm1_only)
+            std::cout << "  ECM: B1=" << ecm_b1() << ", B2=" << ecm_b2() << ", " << ecm_curves()
+                      << " curves (factors -> composite.txt, the rest -> ecm_done.txt)" << std::endl;
+        else
+            std::cout << "  ECM before every test on the card: B1=" << ecm_b1() << ", B2=" << ecm_b2() << ", " << ecm_curves()
+                      << " curves" << std::endl;
+    }
     if (factor_mode)
         std::cout << std::endl;   // (P-1 runs on the card only: no "GPU only" line)
+    else if (opt.sieve_cpu >= 0)
+        std::cout << "  CPU sieve (the card is not used by the sieve)\n" << std::endl;
     else if (opt.gpu_only) {
         std::cout << "  GPU only (no CPU workers)\n" << std::endl;
         if (opt.workers > 0 || opt.threads > 1) std::cout << "[INFO] --gpu-only: --workers / --threads are ignored\n";
@@ -508,7 +575,12 @@ static int run_proth(const ProthOptions& opt) {
         std::vector<std::pair<uint64_t, unsigned>> pairs = opt.file_pairs;
         if (opt.multi_sieve) {
             auto t_sieve_0 = std::chrono::high_resolution_clock::now();
-            pairs = execute_sparse_multi_streaming_sieve(pairs, opt.pstart, opt.pmax);
+            if (opt.sieve_cpu >= 0) {
+                bool ok = false;
+                pairs = execute_cpu_multi_sieve(pairs, opt.pstart, opt.pmax, opt.sieve_cpu, &ok);
+                if (!ok) return 1;
+            }
+            else pairs = execute_sparse_multi_streaming_sieve(pairs, opt.pstart, opt.pmax);
             auto t_sieve_1 = std::chrono::high_resolution_clock::now();
             std::cout << "[DONE] Sparse Sieve time: " << std::chrono::duration<double>(t_sieve_1 - t_sieve_0).count() << " s\n";
             depth = depth_str(opt.pmax);
@@ -696,9 +768,10 @@ static int run_proth(const ProthOptions& opt) {
     g_batch_total_iters = 0;
     g_batch_full_iters = 0;
     auto add_cand = [&](uint64_t k, unsigned n) {
-        if (factor_mode) {   // P-1 alone: its work units (pm1_units), none for a candidate already done with these bounds
+        if (factor_mode) {   // P-1 / ECM alone: their work units, none for a candidate already done with these bounds
             if (!pm1_done_before(k, n)) g_batch_total_iters += pm1_units();
-            g_batch_full_iters += pm1_units();
+            if (!ecm_done_before(k, n)) g_batch_total_iters += ecm_units();
+            g_batch_full_iters += pm1_units() + ecm_units();
             return;
         }
         const unsigned long long it = n > 0 ? n - 1 : 0;
@@ -713,7 +786,9 @@ static int run_proth(const ProthOptions& opt) {
     g_batch_agg = g_progress && (opt.gpu_only ? gpu_at_once : at_once + (opt.gpu ? 1 : 0)) > 1 && total_cands > 1;
     batch_progress_start();   // also one at a time: elapsed / total ETA on the live line
     if (opt.gpu_only)
-        std::cout << "\n  Starting " << (factor_mode ? "P-1" : "Proth Test") << ": " << total_cands << " candidate(s), "
+        std::cout << "\n  Starting "
+                  << (!factor_mode ? "Proth Test" : opt.pm1_b1 && opt.ecm_b1 ? "P-1 + ECM" : opt.ecm_b1 ? "ECM" : "P-1") << ": "
+                  << total_cands << " candidate(s), "
                   << gpu_at_once << " at once on the GPU" << std::endl;
     else
         std::cout << "\n  Starting Proth Test: " << total_cands << " candidate(s) in " << tasks.size()
@@ -787,9 +862,10 @@ int main(int argc, char** argv) {
     if (argc <= 1) {
         std::cout << "Usage: prothlogic --in-file file.txt   k and N from the file (lines: k 2 n 1)\n"
                   << "       prothlogic \"k*2^n+1\"           one candidate, e.g. prothlogic \"25902068371*2^4000168+1\"\n"
-                  << "       prothlogic --n <pow2> --k <k>   one candidate k*2^n+1 (same as above)\n"
-                  << "       prothlogic --n <pow2> --k-start <a> --k-end <b> [--pmax P] [--in-file file.txt]\n"
-                  << "       prothlogic --n-start <a> --n-end <b> --k-start <k> [--in-file file.txt]   fixed k, range of N\n"
+                  << "       prothlogic --n <N> --k <k>      one candidate k*2^n+1 (same as above)\n"
+                  << "       prothlogic --n <N> --k <a>-<b>  fixed N, every k from a to b [--pmax P] [--in-file file.txt]\n"
+                  << "       prothlogic --k <k> --n <a>-<b>  fixed k, every N from a to b [--pmax P] [--in-file file.txt]\n"
+                  << "                     (numbers as 5000000 or 5e6; the older --k-start/--k-end, --n-start/--n-end work too)\n"
                   << "       [--workers W] candidates tested at once (default: automatic)\n"
                   << "       [--threads T] threads per candidate (default 1)\n"
                   << "       [--detail]    calibration, FFT engine, speed estimate, Max Err every 25%\n"
@@ -800,7 +876,12 @@ int main(int argc, char** argv) {
                   << "       [--gpu]       the NVIDIA card tests candidates too (one more worker on the same queue)\n"
                   << "       [--gpu-only]  only the card tests (no CPU workers; e.g. taskset -c 11,23 next to CPU tests)\n"
                   << "       [--pm1 B1 [--pm1-b2 B2]]  P-1 factoring on the card before each test (e.g. --pm1 1e6; B2 = 30 x B1)\n"
-                  << "       [--pm1-only]  with --pm1: only P-1 (factors), no Proth tests\n";
+                  << "       [--pm1-only]  with --pm1: only P-1 (factors), no Proth tests\n"
+                  << "       [--ecm B1 [--ecm-b2 B2] [--ecm-curves C]]  ECM on the card before each test, after P-1\n"
+                  << "                     (e.g. --ecm 11000; B2 = 100 x B1, 40 curves)\n"
+                  << "       [--ecm-only]  with --ecm (and --pm1): only factoring, no Proth tests\n"
+                  << "       [--sieve-cpu T]  sieve the --in-file list on T CPU threads (0: all but 2), no card; N close\n"
+                  << "                     together, --pstart >= 2^20 (e.g. --pstart 1e16 --pmax 2e16 --sieve-only --sieve-cpu 34)\n";
 #ifdef LOTR_GPU_ONLY
         std::cout << "  GPU-only build (./build.sh gpu): the card sieves and tests (always --gpu-only), no --tune\n";
 #endif
@@ -828,21 +909,24 @@ int main(int argc, char** argv) {
 
     if (!opt.in_file.empty() && opt.n_pow2 == 0 && opt.n_start == 0 && !detect_file_mode(opt)) return 1;
     if (opt.n_pow2 == 0 && opt.n_start == 0 && opt.file_pairs.empty()) {
-        std::cerr << "[ERROR] Missing required parameter --n, --n-start or --in-file" << std::endl;
+        std::cerr << "[ERROR] Missing required parameter --n (one N or a range, e.g. --n 5000000-20000000) or --in-file"
+                  << std::endl;
         return 1;
     }
     if (opt.in_file.empty() && opt.k_start == 0) {
-        std::cerr << "[ERROR] Missing required parameter --k-start (unless --in-file is used)" << std::endl;
+        std::cerr << "[ERROR] Missing required parameter --k (one k or a range, e.g. --k 1-1000000), unless --in-file is used"
+                  << std::endl;
         return 1;
     }
 
     if (opt.k_end < opt.k_start) opt.k_end = opt.k_start;
     if (opt.n_end < opt.n_start) opt.n_end = opt.n_start;
 
-
+    // a range of k and a range of N at once: no such mode (one of them is fixed; any pairs: a file)
     if (opt.n_start > 0 && opt.k_start != opt.k_end) {
-        std::cout << "[INFO] N-range mode selected. Forcing K to be fixed (k_end = k_start).\n";
-        opt.k_end = opt.k_start;
+        std::cerr << "[ERROR] A range of k and a range of N together are not supported: fix one of them\n"
+                  << "        (--n N --k A-B or --k K --n A-B), or list the (k, n) pairs in a file for --in-file\n";
+        return 1;
     }
 
     return run_proth(opt);

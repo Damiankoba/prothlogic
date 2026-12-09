@@ -272,6 +272,23 @@ __global__ void k_pmuld(uint32_t* a, const uint32_t* x, const uint32_t* y, int l
     const int c = (int)(t >> lgL);
     a[t] = mmul(a[t], msub(x[t], y[t], c_pr[c].p), c_pr[c].p, c_pr[c].pinv);
 }
+// ECM (gpu_tcomb): o = (A + sb B) (C + sd D) / R + se E F / R; B, D, E = null: absent (F with E)
+__global__ void k_pcomb(uint32_t* o, const uint32_t* A, const uint32_t* B, int sb, const uint32_t* C, const uint32_t* D, int sd,
+                        const uint32_t* E, const uint32_t* F, int se, int lgL, int np) {
+    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (t >= ((size_t)np << lgL)) return;
+    const int ci = (int)(t >> lgL);
+    const uint32_t p = c_pr[ci].p, pv = c_pr[ci].pinv;
+    uint32_t x = A[t], y = C[t];
+    if (B) x = sb > 0 ? madd(x, B[t], p) : msub(x, B[t], p);
+    if (D) y = sd > 0 ? madd(y, D[t], p) : msub(y, D[t], p);
+    uint32_t r = mmul(x, y, p, pv);
+    if (E) {
+        const uint32_t z = mmul(E[t], F[t], p, pv);
+        r = se > 0 ? madd(r, z, p) : msub(r, z, p);
+    }
+    o[t] = r;
+}
 
 // 1. digits (first L/2) -> residues of every prime. d mod p without a 64-bit division (slow on the card):
 // |d| = xh*2^32 + xl, R*|d| = xl*R + xh*R^2 = mmul(xl, R^2) + mmul(xh, R^3), then one mmul by 1 divides by R
@@ -1346,6 +1363,19 @@ void gpu_mul_td(GpuEngine* g, int dst, int x, int tg, int tb) {
     block<1>(g, g->a);
     k_pmuld<<<grid(g->L * g->pl.np), 256, 0, g->st>>>(g->a, (const uint32_t*)g->tbuf.at(tg), (const uint32_t*)g->tbuf.at(tb),
                                                       g->pl.lgL, g->pl.np);
+    block<2>(g, g->a);
+    inv_outer(g, g->a);
+    finish(g, g->slot[dst]);
+}
+void gpu_tcomb(GpuEngine* g, int dst, int a, int sb, int b, int c, int sd, int d, int se, int e, int f) {
+    if (a < 0 || c < 0 || (e < 0) != (f < 0)) throw std::runtime_error("gpu_tcomb: a, c and e with f are needed");
+    if (g->hy) {
+        auto H = [&](int i) { return i < 0 ? (const uint2*)nullptr : (const uint2*)g->tbuf.at(i); };
+        hyb_tcomb(g, dst, H(a), H(b), sb, H(c), H(d), sd, H(e), H(f), se);
+        return;
+    }
+    auto T = [&](int i) { return i < 0 ? (const uint32_t*)nullptr : (const uint32_t*)g->tbuf.at(i); };
+    k_pcomb<<<grid(g->L * g->pl.np), 256, 0, g->st>>>(g->a, T(a), T(b), sb, T(c), T(d), sd, T(e), T(f), se, g->pl.lgL, g->pl.np);
     block<2>(g, g->a);
     inv_outer(g, g->a);
     finish(g, g->slot[dst]);
