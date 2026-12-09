@@ -93,8 +93,10 @@ and saves them to a file in the ABC format, which LLR2 reads too. Nothing is tes
 A deep sieve of a large range can take hours.
 
 ```bash
-./prothlogic --k 25902068371 --n-start 4000000 --n-end 5000000 --pmax 1e12 --sieve-only --out-sieve list.txt
+./prothlogic --k 25902068371 --n 4000000-5000000 --pmax 1e12 --sieve-only --out-sieve list.txt
 ```
+
+`--n A-B` is a range of n for one k; `--n N --k A-B` is a range of k for one n.
 
 **3. Test the list.** Use the CPU and the card together, or the card alone:
 
@@ -144,6 +146,7 @@ license, with its source code.
 
 ## Documentation
 
+- [Options at a Glance](docs/flags.md): all command-line options on one page, with examples.
 - [User Guide](docs/user-guide.md): all options, file formats, output, checkpoints and tips.
 - [Tuning and Diagnostics](docs/tuning-and-diagnostics.md): environment variables, measuring and profiling.
 - [Architecture](docs/architecture.md): how the test, the CPU and GPU engines and the sieve work inside.
