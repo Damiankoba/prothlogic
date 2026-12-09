@@ -3,6 +3,25 @@ Succesfull run and my bigest tested number, it took almost 11 days on this hardw
 If there was 1 iteration in the last segment, all the constant overhead (approx. 0.8 s) falls on it, hence 796.8 ms/iter. Whole test is stable
 
 
+root@C.60387947:~/prothlogic58$ ./prothlogic "681*2^332192797+1" --gpu-only
+
+  ProthLogic 5.8 & GPUsieve
+  681*2^332192797+1  (100000000 decimal digits)
+  GPU only (no CPU workers)
+
+
+  Starting Proth Test: 1 candidate(s), 1 at once on the GPU
+[GPU] NVIDIA GeForce RTX 5080: GPU only, 1 candidate(s) at once on the card
+[GPU] L2 order bench: all primes 1364.2 us vs prime by prime 1331.9 us a square -> prime by prime (1.0 s)
+[GPU] L2 order bench: all primes 1012.6 us vs prime by prime 996.0 us a square -> prime by prime (0.8 s)
+[GPU] WIDE 7 bench: 2^22 x 4 40-bit 1.3674 ms/iter vs WIDE 7 7*2^18 x 7 (statistical) 1.0142 ms/iter (-25.8%), values equal -> WIDE 7 (3.8 s)
+  [GPU] 681*2^332192797+1: HYBRID NTT 7*2^18 complex (7*2^19 digits) x 7 primes, 91-bit digits, 2 carry passes, column pass 512 rows (L2 order by prime, 2 streams), WIDE (statistical), radix-16 block
+[+] 681*2^332192797+1 is not prime. Proth RES64: 0x1AFBE417955D00C3 Time : 347558.601 sec. (a=5)
+
+Calculations finished.
+Total computation time: 294832.28 s
+
+
 root@C.57042128:~/prothlogic58$ ./prothlogic --n 332192806 --k-start 7 --gpu-only --detail 
 
   ProthLogic 5.8 & GPUsieve
