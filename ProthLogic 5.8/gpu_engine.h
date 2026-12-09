@@ -29,8 +29,13 @@ extern "C" {
     void flush_prime_batch_gpu_from_vram(uint32_t n, uint64_t k_start, uint64_t k_end);
 
     // SPARSE SIEVE (list of k)
-    void process_sparse_prime_batch_gpu_from_vram(uint32_t n);    
+    void process_sparse_prime_batch_gpu_from_vram(uint32_t n);
     void flush_sparse_prime_batch_gpu_from_vram(uint32_t n);
+
+    // SPARSE SIEVE of (k, n) pairs with several n; init returns the number of distinct n
+    uint32_t init_sparse_multi_gpu_sieve(const uint64_t* h_ks, const uint32_t* h_ns, uint32_t num, uint64_t max_primes_per_batch);
+    void process_sparse_multi_prime_batch_gpu_from_vram(void);
+    void finalize_sparse_multi_gpu_sieve(uint8_t* h_is_active);
 
 // SIEVE FOR A RANGE OF N (fixed k)
     void process_prime_batch_gpu_for_n_range(uint64_t k_val, uint32_t n_start, uint32_t n_end);    

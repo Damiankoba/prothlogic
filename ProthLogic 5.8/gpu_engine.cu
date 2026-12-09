@@ -440,6 +440,47 @@ __global__ void check_sparse_candidates_kernel_fast(
     }
 }
 
+// Sparse sieve of (k, n) pairs with several n (e.g. the 100M groups n = 332192797..804 at once): the pairs sorted by
+// (n, k), segment s = the k values of one n (seg_off[s] .. seg_off[s+1]-1). Per prime one t = -2^(-n) for the first n,
+// then a halving per step of n (-2^-(n+1) = t/2 mod p); a gap > 64 computes the power again. A few n cost about one.
+__global__ void check_sparse_multi_kernel(
+    uint8_t* __restrict__ is_active,
+    const uint64_t* __restrict__ ks,
+    const uint32_t* __restrict__ seg_n,
+    const uint32_t* __restrict__ seg_off,
+    uint32_t nseg,
+    const uint64_t* __restrict__ primes,
+    uint64_t count)
+{
+    const uint64_t idx = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const uint64_t p = primes[idx];
+    if (p < 3) return;
+
+    uint64_t t = 0;
+    uint32_t prev = 0;
+    for (uint32_t s = 0; s < nseg; ++s) {
+        const uint32_t n = seg_n[s];
+        if (s == 0 || n - prev > 64) t = p - inv_pow2_mod(n, p);           // 2^-n in [1, p-1]
+        else for (uint32_t d = prev; d < n; ++d) t = (t & 1ULL) ? ((t + p) >> 1) : (t >> 1);
+        prev = n;
+        const uint32_t a = seg_off[s], b = seg_off[s + 1];
+        const uint64_t kmin = ks[a], kmax = ks[b - 1];
+        if (p > kmax) {                                                      // k mod p == k
+            if (t < kmin || t > kmax) continue;
+            uint32_t lo = a, hi = b;
+            while (lo < hi) {
+                const uint32_t mid = (lo + hi) >> 1;
+                if (ks[mid] < t) lo = mid + 1; else hi = mid;
+            }
+            for (uint32_t j = lo; j < b && ks[j] == t; ++j) is_active[j] = 0;
+        } else {
+            for (uint32_t i = a; i < b; ++i)
+                if (ks[i] % p == t) is_active[i] = 0;
+        }
+    }
+}
+
 // Sieve over N (fixed k): k * 2^n = -1 (mod p). Instead of the inverse of k (Fermat, ~75 multiplications) compute c = k * 2^n_start mod p
 // and loop c = 2c mod p; a hit when c == p - 1.
 __global__ void check_proth_candidates_n_range_kernel_fast(
@@ -941,6 +982,271 @@ static void qr_free() {
     d_qr_cap = 0;
 }
 
+// -------------------------------------------------------------------------
+// The power residue filter (LOTR_NSIEVE_QR unset; =1 the quadratic residue split above, =0 no filter): the quadratic
+// residue filter extended to the small prime powers q^e | p-1, q^e from {2,4,8,16, 3,9, 5, 7}.
+// k 2^n == -1 (mod p) means 2^n (-k) == 1; raised to h = (p-1)/q^e it lives in the subgroup of order q^e:
+//     a^n c == 1,  a = 2^h, c = (-k)^h.
+// c not in <a> -> no n at all, the prime is skipped; otherwise n == L (mod ord a), L found by trying the ord a <= 16
+// powers. The classes of all q combine (Chinese remainder theorem) into n == r (mod M), M | 5040, and the BSGS runs on
+// n = n0 + M i only (base 2^M). The powers once per prime: A = 2^h, C = (-k)^h with h = (p-1)/Q, Q = all q^e together,
+// then a = A^(Q/q^e), c = C^(Q/q^e) (small exponents). Model: scratchpad sim_reszty.py (~43% of the primes skipped, mean
+// stride ~26, ~1.5-2x less work than the quadratic residue filter) and model_res_bsgs.py (these kernels in Python,
+// Montgomery arithmetic included: 0 differences vs the plain walk). The primes go into buckets by floor(log2 M), so the
+// warps of one launch have similar work (lesson of the quadratic residue v1); each bucket its own launch and m.
+// -------------------------------------------------------------------------
+#define RES_BUCKETS 13                  // floor(log2 M) = 0..12 (M <= 5040)
+
+__device__ __forceinline__ uint64_t mont_pow_u64(uint64_t base, uint64_t e, uint64_t one, uint64_t p, uint64_t p_inv) {
+    uint64_t x = one;
+    if (e == 0) return x;
+    for (int b = 63 - __clzll((long long)e); b >= 0; --b) {
+        x = monty_mul(x, x, p, p_inv);
+        if ((e >> b) & 1ULL) x = monty_mul(x, base, p, p_inv);
+    }
+    return x;
+}
+// 2^e in Montgomery form for a 64-bit e (bsgs2_mpow2 takes 32 bits)
+__device__ __forceinline__ uint64_t mpow2_u64(uint64_t e, uint64_t one, uint64_t p, uint64_t p_inv) {
+    uint64_t x = one;
+    if (e == 0) return x;
+    for (int b = 63 - __clzll((long long)e); b >= 0; --b) {
+        x = monty_mul(x, x, p, p_inv);
+        if ((e >> b) & 1ULL) { x <<= 1; if (x >= p) x -= p; }
+    }
+    return x;
+}
+
+// (M << 16) | o0 for a prime (n = n_start + o0 + M i), 0 = no n in the range. p >= 3, km = k mod p != 0.
+__device__ uint32_t res_filter(uint64_t p, uint64_t km, uint32_t n_start, uint32_t range) {
+    const uint64_t p_inv = calc_p_inv(p);
+    const uint64_t one = bsgs2_r64(p);
+    const uint64_t pm1 = p - 1;
+    const int tz = __ffsll((long long)pm1) - 1;
+    const uint32_t q2 = 1u << (tz < 4 ? tz : 4);
+    const uint32_t q3 = (pm1 % 9 == 0) ? 9u : (pm1 % 3 == 0) ? 3u : 1u;
+    const uint32_t q5 = (pm1 % 5 == 0) ? 5u : 1u;
+    const uint32_t q7 = (pm1 % 7 == 0) ? 7u : 1u;
+    const uint32_t Q = q2 * q3 * q5 * q7;
+    const uint64_t h = pm1 / Q;
+    const uint64_t A = mpow2_u64(h, one, p, p_inv);                                   // 2^h
+    const uint64_t r2 = bsgs2_mpow2(64, one, p, p_inv);                               // 2^64 in Montgomery form
+    const uint64_t C = mont_pow_u64(monty_mul(p - km, r2, p, p_inv), h, one, p, p_inv);   // (-k)^h
+    const uint32_t qq[4] = { 2u, 3u, 5u, 7u };
+    const uint32_t qe[4] = { q2, q3, q5, q7 };
+    uint32_t M = 1, r = 0;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (qe[t] == 1u) continue;
+        const uint32_t cof = Q / qe[t];
+        const uint64_t a = mont_pow_u64(A, cof, one, p, p_inv);     // order q^s, s <= e
+        const uint64_t c = mont_pow_u64(C, cof, one, p, p_inv);
+        uint32_t qs = 1;
+        for (uint64_t z = a; z != one; z = mont_pow_u64(z, qq[t], one, p, p_inv)) qs *= qq[t];
+        uint64_t y = c;
+        int L = -1;
+        for (uint32_t s = 0; s < qs; ++s) {                          // c a^L == 1
+            if (y == one) { L = (int)s; break; }
+            y = monty_mul(y, a, p, p_inv);
+        }
+        if (L < 0) return 0;                                         // c not in <a>: no n
+        uint32_t s = 0;                                              // r' = r + M s == L (mod qs)
+        while ((r + M * s) % qs != (uint32_t)L) ++s;
+        r += M * s;
+        M *= qs;
+    }
+    const uint32_t o0 = (r + M - n_start % M) % M;
+    if (o0 >= range) return 0;
+    return (M << 16) | o0;
+}
+
+// meta[i] = res_filter of prime i (0 = skipped), cnt[b] += the primes of bucket b = floor(log2 M)
+__global__ void bsgs_res_split_kernel(const uint64_t* primes, uint64_t count, uint64_t k_val, uint32_t n_start, uint32_t range,
+                                      uint32_t* meta, int* cnt) {
+    __shared__ int s_cnt[RES_BUCKETS];
+    if (threadIdx.x < RES_BUCKETS) s_cnt[threadIdx.x] = 0;
+    __syncthreads();
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        uint32_t mt = 0;
+        const uint64_t p = primes[i];
+        if (p >= 3) {
+            const uint64_t km = bsgs2_mod(k_val, p);
+            if (km != 0) mt = res_filter(p, km, n_start, range);      // p | k: never a divisor
+        }
+        meta[i] = mt;
+        if (mt) atomicAdd(&s_cnt[31 - __clz(mt >> 16)], 1);
+    }
+    __syncthreads();
+    if (threadIdx.x < RES_BUCKETS && s_cnt[threadIdx.x]) atomicAdd(&cnt[threadIdx.x], s_cnt[threadIdx.x]);
+}
+
+// The primes with meta != 0 into the bucket lists (cur[b]: the next free place of bucket b; one global atomic per block
+// and bucket). The order inside a bucket does not matter (a hit only clears a byte).
+__global__ void bsgs_res_scatter_kernel(const uint64_t* primes, const uint32_t* meta, uint64_t count, int* cur,
+                                        uint64_t* out_p, uint32_t* out_meta) {
+    __shared__ int s_cnt[RES_BUCKETS], s_base[RES_BUCKETS];
+    if (threadIdx.x < RES_BUCKETS) s_cnt[threadIdx.x] = 0;
+    __syncthreads();
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t mt = (i < count) ? meta[i] : 0u;
+    int b = 0, loc = 0;
+    if (mt) { b = 31 - __clz(mt >> 16); loc = atomicAdd(&s_cnt[b], 1); }
+    __syncthreads();
+    if (threadIdx.x < RES_BUCKETS && s_cnt[threadIdx.x]) s_base[threadIdx.x] = atomicAdd(&cur[threadIdx.x], s_cnt[threadIdx.x]);
+    __syncthreads();
+    if (mt) {
+        const int pos = s_base[b] + loc;
+        out_p[pos] = primes[i];
+        out_meta[pos] = mt;
+    }
+}
+
+// v3 with the stride M of res_filter: n = n_start + o0 + M (g m + j), baby values -2^(-M j), giant steps 2^(M m).
+// The same table, fingerprints and exact checks as v3; a repeat (ord_p(2^M) < m) -> the plain walk over the whole range.
+template <int MB>
+__global__ void __launch_bounds__(Bsgs3<MB>::W * 32, Bsgs3<MB>::MINB) check_n_range_bsgs_res_kernel(
+    uint8_t* is_candidate,
+    const uint64_t* primes_batch,
+    const uint32_t* meta,
+    uint64_t k_val,
+    uint32_t n_start,
+    uint32_t range,
+    uint64_t count)
+{
+    typedef Bsgs3<MB> C;
+    __shared__ uint32_t s_tab[C::W][C::H];
+
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t w = threadIdx.x >> 5;
+    const uint64_t prime_idx = (uint64_t)blockIdx.x * C::W + w;
+    if (prime_idx >= count) return;                 // the whole warp: one prime per warp
+
+    const uint64_t p = primes_batch[prime_idx];
+    const uint32_t mt = meta[prime_idx];
+    const uint32_t M = mt >> 16, o0 = mt & 0xFFFFu;
+    const uint64_t k_mod = bsgs2_mod(k_val, p);     // != 0: the split dropped p | k
+    const uint32_t rr = (range - o0 + M - 1) / M;   // n = n_start + o0 + M i, i < rr (o0 < range)
+    const uint64_t p_inv = calc_p_inv(p);
+    const uint64_t one = bsgs2_r64(p);              // 1 in Montgomery form
+    const uint64_t half = (one & 1ULL) ? ((one + p) >> 1) : (one >> 1);   // 2^-1, Montgomery form
+    const uint64_t binv = mont_pow_u64(half, M, one, p, p_inv);           // 2^-M
+    const uint64_t step = mont_pow_u64(binv, 32, one, p, p_inv);          // 2^(-32 M)
+
+    uint32_t* tab = s_tab[w];
+    for (uint32_t s = lane; s < (uint32_t)C::H; s += 32) tab[s] = BSGS2_EMPTY;
+    __syncwarp();
+
+    // baby steps: lane L stores j = L + 32t, the value -2^(-M j) mod p (x plain: monty(2^(-M L) Montgomery, 1))
+    uint64_t x = monty_mul(mont_pow_u64(binv, lane, one, p, p_inv), 1ULL, p, p_inv);
+    bool dup = false;
+    for (uint32_t t = 0; t < (uint32_t)C::M / 32; ++t) {
+        const uint32_t j = lane + 32 * t;
+        const uint64_t h = (p - x) * 0x9E3779B97F4A7C15ULL;
+        uint32_t slot = (uint32_t)(h >> (64 - C::HB));
+        uint32_t fp = (uint32_t)(h >> (64 - C::HB - C::FPB)) & C::FPMASK;
+        if (fp == C::FPMASK) fp = C::FPMASK - 1;    // no entry equals BSGS2_EMPTY
+        const uint32_t entry = (fp << MB) | j;
+        while (true) {
+            const uint32_t old = atomicCAS(&tab[slot], BSGS2_EMPTY, entry);
+            if (old == BSGS2_EMPTY) break;
+            if ((old >> MB) == fp) {                // the same fingerprint: the same value? <=> 2^(M |j - j'|) == 1
+                const uint32_t jo = old & (uint32_t)(C::M - 1);
+                const uint32_t d = ((j > jo) ? j - jo : jo - j) * M;
+                if (bsgs2_mpow2(d, one, p, p_inv) == one) { dup = true; break; }
+            }
+            slot = (slot + 1) & (uint32_t)(C::H - 1);
+        }
+        x = monty_mul(x, step, p, p_inv);           // * 2^(-32 M)
+    }
+    const bool fallback = __any_sync(0xFFFFFFFFu, dup);
+    __syncwarp();
+
+    if (fallback) {                                 // the plain walk (all n), the range split between the lanes
+        const uint32_t ws = (range + 31) / 32;
+        const uint32_t a = lane * ws;
+        if (a >= range) return;
+        const uint32_t e = (a + ws < range) ? a + ws : range;
+        uint64_t c = monty_mul(bsgs2_mpow2(n_start + a, one, p, p_inv), k_mod, p, p_inv);   // k * 2^(n_start + a)
+        for (uint32_t i = a; i < e; ++i) {
+            if (c == p - 1) is_candidate[i] = 0;
+            c <<= 1;
+            if (c >= p) c -= p;
+        }
+        return;
+    }
+
+    // giant steps: lane L takes g = g0 .. g1-1
+    const uint32_t giants = (rr + C::M - 1) / C::M;
+    const uint32_t gs = (giants + 31) / 32;
+    const uint32_t g0 = lane * gs;
+    if (g0 >= giants) return;
+    const uint32_t g1 = (g0 + gs < giants) ? g0 + gs : giants;
+    const uint64_t m_mont = bsgs2_mpow2((uint32_t)C::M * M, one, p, p_inv);                        // 2^(M m)
+    uint64_t G = monty_mul(bsgs2_mpow2(n_start + o0 + g0 * (uint32_t)C::M * M, one, p, p_inv), k_mod, p, p_inv);
+    for (uint32_t g = g0; g < g1; ++g) {
+        const uint64_t h = G * 0x9E3779B97F4A7C15ULL;
+        uint32_t slot = (uint32_t)(h >> (64 - C::HB));
+        uint32_t fp = (uint32_t)(h >> (64 - C::HB - C::FPB)) & C::FPMASK;
+        if (fp == C::FPMASK) fp = C::FPMASK - 1;
+        uint32_t e;
+        while ((e = tab[slot]) != BSGS2_EMPTY) {
+            if ((e >> MB) == fp) {                  // a candidate: check G * 2^(M j) == -1 exactly
+                const uint32_t j = e & (uint32_t)(C::M - 1);
+                const uint64_t c = monty_mul(G, bsgs2_mpow2(j * M, one, p, p_inv), p, p_inv);
+                if (c == p - 1) {
+                    const uint32_t off = g * C::M + j;
+                    if (off < rr) is_candidate[o0 + off * M] = 0;
+                    break;
+                }
+            }
+            slot = (slot + 1) & (uint32_t)(C::H - 1);
+        }
+        G = monty_mul(G, m_mont, p, p_inv);         // G * 2^(M m)
+    }
+}
+
+template <int MB>
+static void launch_bsgs_res(uint8_t* cand, const uint64_t* primes, const uint32_t* meta, uint64_t k, uint32_t n_start,
+                            uint32_t range, uint64_t count) {
+    if (count == 0) return;
+    const uint64_t blocks = (count + Bsgs3<MB>::W - 1) / Bsgs3<MB>::W;
+    check_n_range_bsgs_res_kernel<MB><<<(unsigned)blocks, Bsgs3<MB>::W * 32>>>(cand, primes, meta, k, n_start, range, count);
+}
+static void launch_bsgs_res_mb(int mb, uint8_t* cand, const uint64_t* primes, const uint32_t* meta, uint64_t k,
+                               uint32_t n_start, uint32_t range, uint64_t count) {
+    switch (mb) {
+    case 5:  launch_bsgs_res<5>(cand, primes, meta, k, n_start, range, count); break;
+    case 6:  launch_bsgs_res<6>(cand, primes, meta, k, n_start, range, count); break;
+    case 7:  launch_bsgs_res<7>(cand, primes, meta, k, n_start, range, count); break;
+    case 8:  launch_bsgs_res<8>(cand, primes, meta, k, n_start, range, count); break;
+    case 9:  launch_bsgs_res<9>(cand, primes, meta, k, n_start, range, count); break;
+    default: launch_bsgs_res<10>(cand, primes, meta, k, n_start, range, count); break;
+    }
+}
+// m for a bucket: the smallest 4 m + ceil(R/m), m = 2^5 .. 2^10, R = the strided range of the bucket's smallest M
+static int bsgs_res_pick_mb(uint32_t r) {
+    int best = 5; uint64_t best_cost = ~0ULL;
+    for (int mb = 5; mb <= 10; ++mb) {
+        const uint64_t m = 1ULL << mb, cost = 4 * m + (r + m - 1) / m;
+        if (cost < best_cost) { best_cost = cost; best = mb; }
+    }
+    return best;
+}
+
+static uint32_t* d_res_meta = nullptr;              // res_filter per prime of the batch
+static uint64_t* d_res_p = nullptr;                 // the bucket lists: primes ...
+static uint32_t* d_res_meta2 = nullptr;             // ... and their meta
+static int* d_res_cnt = nullptr;                    // [counts | cursors], 2 x RES_BUCKETS
+static uint64_t d_res_cap = 0;
+static void res_free() {
+    if (d_res_meta) { cudaFree(d_res_meta); d_res_meta = nullptr; }
+    if (d_res_p) { cudaFree(d_res_p); d_res_p = nullptr; }
+    if (d_res_meta2) { cudaFree(d_res_meta2); d_res_meta2 = nullptr; }
+    if (d_res_cnt) { cudaFree(d_res_cnt); d_res_cnt = nullptr; }
+    d_res_cap = 0;
+}
+
 // m = 2^MB for a range: the smallest 4*m + ceil(R/m) over MB = 8..10 (LOTR_NSIEVE_MB=8..11 forces it). A baby step
 // (atomicCAS into the table) costs ~4 giant steps (measured: R = 200k best at m=256, R = 1M at m=512) -> m ~ sqrt(R)/2
 static int bsgs3_pick_mb(uint32_t range) {
@@ -1071,6 +1377,67 @@ extern "C" void finalize_sparse_gpu_sieve(uint8_t* h_is_active) {
     if (d_vram_bit_mask != nullptr) { cudaFree(d_vram_bit_mask); d_vram_bit_mask = nullptr; }
 }
 
+// Sparse sieve of (k, n) pairs with several n: init sorts the pairs by (n, k) and builds the segments; finalize returns
+// is_active in the input order.
+static uint32_t* d_multi_seg_n = nullptr;
+static uint32_t* d_multi_seg_off = nullptr;
+static uint32_t g_multi_nseg = 0;
+
+extern "C" uint32_t init_sparse_multi_gpu_sieve(const uint64_t* h_ks, const uint32_t* h_ns, uint32_t num, uint64_t max_primes_per_batch) {
+    current_num_ks = num;
+    g_sparse_perm.resize(num);
+    for (uint32_t i = 0; i < num; ++i) g_sparse_perm[i] = i;
+    std::sort(g_sparse_perm.begin(), g_sparse_perm.end(), [&](uint32_t a, uint32_t b) {
+        return h_ns[a] != h_ns[b] ? h_ns[a] < h_ns[b] : h_ks[a] < h_ks[b];
+    });
+    std::vector<uint64_t> sorted_ks(num);
+    std::vector<uint32_t> seg_n, seg_off;
+    for (uint32_t i = 0; i < num; ++i) {
+        const uint32_t j = g_sparse_perm[i];
+        sorted_ks[i] = h_ks[j];
+        if (seg_n.empty() || seg_n.back() != h_ns[j]) { seg_n.push_back(h_ns[j]); seg_off.push_back(i); }
+    }
+    seg_off.push_back(num);
+    g_multi_nseg = (uint32_t)seg_n.size();
+
+    cudaMalloc(&d_sparse_is_active, num * sizeof(uint8_t));
+    cudaMalloc(&d_sparse_ks, num * sizeof(uint64_t));
+    cudaMalloc(&d_multi_seg_n, seg_n.size() * sizeof(uint32_t));
+    cudaMalloc(&d_multi_seg_off, seg_off.size() * sizeof(uint32_t));
+    cudaMemset(d_sparse_is_active, 1, num * sizeof(uint8_t));
+    cudaMemcpy(d_sparse_ks, sorted_ks.data(), num * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_multi_seg_n, seg_n.data(), seg_n.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_multi_seg_off, seg_off.data(), seg_off.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+
+    cudaMalloc(&d_internal_prime_batch, max_primes_per_batch * sizeof(uint64_t));
+    cudaMalloc(&d_internal_prime_count, sizeof(int));
+    cudaMemset(d_internal_prime_count, 0, sizeof(int));
+    g_t_gen = g_t_extract = g_t_check = 0.0;
+    return g_multi_nseg;
+}
+
+extern "C" void process_sparse_multi_prime_batch_gpu_from_vram(void) {
+    int current_count = 0;
+    cudaMemcpy(&current_count, d_internal_prime_count, sizeof(int), cudaMemcpyDeviceToHost);
+    if (current_count > 0) {
+        SieveTimer _t(g_t_check);
+        const int threads = 256;
+        const int blocks = (current_count + threads - 1) / threads;
+        check_sparse_multi_kernel<<<blocks, threads>>>(d_sparse_is_active, d_sparse_ks, d_multi_seg_n, d_multi_seg_off,
+                                                       g_multi_nseg, d_internal_prime_batch, (uint64_t)current_count);
+        cudaError_t err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) printf("\n[FATAL KERNEL ERROR] Sparse sieve (several n) kernel error: %s\n", cudaGetErrorString(err));
+        cudaMemset(d_internal_prime_count, 0, sizeof(int));
+    }
+}
+
+extern "C" void finalize_sparse_multi_gpu_sieve(uint8_t* h_is_active) {
+    finalize_sparse_gpu_sieve(h_is_active);
+    if (d_multi_seg_n) { cudaFree(d_multi_seg_n); d_multi_seg_n = nullptr; }
+    if (d_multi_seg_off) { cudaFree(d_multi_seg_off); d_multi_seg_off = nullptr; }
+    g_multi_nseg = 0;
+}
+
 extern "C" void finalize_gpu_sieve(uint8_t* h_is_candidate) {
     cudaMemcpy(h_is_candidate, d_is_candidate, current_range_size * sizeof(uint8_t), cudaMemcpyDeviceToHost);
     sieve_prof_print("FULL/N-RANGE");
@@ -1081,6 +1448,7 @@ extern "C" void finalize_gpu_sieve(uint8_t* h_is_candidate) {
     if (d_vram_bit_mask != nullptr) { cudaFree(d_vram_bit_mask); d_vram_bit_mask = nullptr; }
     if (d_small_primes_vram != nullptr) { cudaFree(d_small_primes_vram); d_small_primes_vram = nullptr; }
     qr_free();
+    res_free();
 
     // CRITICAL: reset the state for further tests in the same process
     current_allocated_window_size = 0; 
@@ -1103,17 +1471,18 @@ extern "C" void process_prime_batch_gpu_for_n_range(uint64_t k_val, uint32_t n_s
             const char* e = std::getenv("LOTR_NSIEVE_BSGS");
             return (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : (e && *e == '2') ? 2 : 3;
         }();
-        // LOTR_NSIEVE_QR=0: v3 without the quadratic residue filter (comparisons)
+        // LOTR_NSIEVE_QR: unset = the power residue filter, 1 = only the quadratic residue filter (5.8 release),
+        // 0 = v3 without a filter (comparisons)
         static const int qr = [] {
             const char* e = std::getenv("LOTR_NSIEVE_QR");
-            return (e && *e == '0') ? 0 : 1;
+            return (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : 2;
         }();
         if (bsgs_mode != 0 && range >= BSGS_MIN_RANGE) {
             const int mb = (bsgs_mode == 3) ? bsgs3_pick_mb(range) : 8;
             static bool told = false;                // --detail only
             if (g_detail && !told) {
                 std::printf("\n[SIEVE] N-range check: baby-step giant-step v%d, table %d per prime%s\n", bsgs_mode, 1 << mb,
-                            bsgs_mode == 3 && qr ? ", quadratic residue filter" : "");
+                            bsgs_mode != 3 || !qr ? "" : qr == 1 ? ", quadratic residue filter" : ", power residue filter");
                 told = true;
             }
             if (bsgs_mode == 1) {
@@ -1122,6 +1491,42 @@ extern "C" void process_prime_batch_gpu_for_n_range(uint64_t k_val, uint32_t n_s
             } else if (bsgs_mode == 2) {
                 const uint64_t blocks = ((uint64_t)current_count + BSGS2_WARPS - 1) / BSGS2_WARPS;
                 check_n_range_bsgs2_kernel<<<(unsigned)blocks, BSGS2_WARPS * 32>>>(d_is_candidate, d_internal_prime_batch, k_val, n_start, range, current_count);
+            } else if (qr == 2) {                    // the power residue filter: meta + counts, bucket lists, one launch per bucket
+                const uint64_t cnt = (uint64_t)current_count;
+                if (cnt > d_res_cap) {
+                    res_free();
+                    if (cudaMalloc(&d_res_meta, cnt * sizeof(uint32_t)) != cudaSuccess ||
+                        cudaMalloc(&d_res_p, cnt * sizeof(uint64_t)) != cudaSuccess ||
+                        cudaMalloc(&d_res_meta2, cnt * sizeof(uint32_t)) != cudaSuccess ||
+                        cudaMalloc(&d_res_cnt, 2 * RES_BUCKETS * sizeof(int)) != cudaSuccess) {
+                        printf("\n[FATAL] the power residue filter: no VRAM for %llu primes\n", (unsigned long long)cnt);
+                        exit(1);
+                    }
+                    d_res_cap = cnt;
+                }
+                const unsigned blocks = (unsigned)((cnt + 255) / 256);
+                cudaMemset(d_res_cnt, 0, RES_BUCKETS * sizeof(int));
+                bsgs_res_split_kernel<<<blocks, 256>>>(d_internal_prime_batch, cnt, k_val, n_start, range, d_res_meta, d_res_cnt);
+                int nb[RES_BUCKETS], off[RES_BUCKETS], kept = 0;
+                cudaMemcpy(nb, d_res_cnt, RES_BUCKETS * sizeof(int), cudaMemcpyDeviceToHost);
+                for (int b = 0; b < RES_BUCKETS; ++b) { off[b] = kept; kept += nb[b]; }
+                cudaMemcpy(d_res_cnt + RES_BUCKETS, off, RES_BUCKETS * sizeof(int), cudaMemcpyHostToDevice);
+                bsgs_res_scatter_kernel<<<blocks, 256>>>(d_internal_prime_batch, d_res_meta, cnt, d_res_cnt + RES_BUCKETS,
+                                                         d_res_p, d_res_meta2);
+                static bool told3 = false;
+                if (g_detail && !told3) {
+                    std::printf("[SIEVE] power residue filter: %d of %d primes skipped; by stride M (2^b..2^(b+1)-1):",
+                                current_count - kept, current_count);
+                    for (int b = 0; b < RES_BUCKETS; ++b) if (nb[b]) std::printf(" %d:%d", 1 << b, nb[b]);
+                    std::printf("\n");
+                    told3 = true;
+                }
+                for (int b = 0; b < RES_BUCKETS; ++b) {
+                    if (!nb[b]) continue;
+                    const uint32_t rb = (range + (1u << b) - 1) >> b;
+                    launch_bsgs_res_mb(bsgs_res_pick_mb(rb), d_is_candidate, d_res_p + off[b], d_res_meta2 + off[b], k_val,
+                                       n_start, range, (uint64_t)nb[b]);
+                }
             } else if (qr) {                         // split into the full and the half list, then one launch each
                 const uint64_t cnt = (uint64_t)current_count;
                 if (cnt > d_qr_cap) {

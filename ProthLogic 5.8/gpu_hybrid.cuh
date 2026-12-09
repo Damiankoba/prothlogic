@@ -35,14 +35,27 @@ struct HP {                      // the primes of one engine (depend on k): in d
     uint32_t cu[8];              // sigma^-M tau^D1 x R: the same for the unpack weights (hw2 UW, / 2 when s_j < D1)
     uint32_t c52[8];             // 2^52 mod p (hredc2: the wide digits)
     uint32_t c84[8];   // 2^84 mod p (hredc2: digits of 84 bits and more)
+    // the mixed length (HybEngine::r7, k_hblock7): w7^m = c_m + i s_m (m = 1 .. 3) x R, w7 the forward root of order 7
+    // (w7^-m = c_m - i s_m: 7 | p + 1, so w7^p = w7^-1 is the conjugate)
+    uint32_t c7[8][3], s7[8][3];
 };
 struct H4 { uint64_t w[4]; };   // P of the wide digits (6-8 primes of 31 bits)
 // the CRT by a fractional estimate (hcrtf): c_i x R, 1 / p_i, P / p_i and P in words of 32 bits
-struct HF { uint32_t ci[8]; double ip[8]; uint32_t Q[8][8]; uint32_t P[8]; };
+struct HF { uint32_t ci[8]; uint64_t fi[8]; uint32_t Q[8][8]; uint32_t P[8]; };   // fi = round(2^60 / p_i) (hcrtf)
 
 struct HybEngine {
     int lgL = 0, lgM = 0, np = 0, B = 0, Bm = 0, H = 0, npass = 0, d = 0, shn = 0;
     size_t L = 0, M = 0;
+    // the mixed length (plan 13, 100M): r7 = 7 -> L = 7 * 2^lgL, M = 7 * 2^lgM (lgL, lgM the powers of 2 alone): the
+    // column pass of 512 rows + k_hblock7 (3584 = 7 x 512 a block); 0 = L = 2^lgL. The kernels take the length as
+    // lg | r << 8 (hsz, hpos, hmodx): the same values as before for r = 0
+    int r7 = 0;
+    // the mixed length taken by the statistical bound (the worst case does not fit, e.g. 100M k = 681, 749, 771): the
+    // GEC is the guard, and two failed checks in a row rebuild the engine by the worst case (gpu_set_strict)
+    bool stat = false;
+    int xL() const { return lgL | (r7 << 8); }
+    int xM() const { return lgM | (r7 << 8); }
+    int xq() const { return (lgM - lgR) | (r7 << 8); }   // the columns of the column pass, q = M >> lgR
     uint64_t nd = 0;             // n + d = e_L
     uint64_t kinv = 0;           // floor((2^64 - 1) / k) (the fold in k_hcrtE)
     bool col = false;            // the column pass (when it fits: 10 outer levels, 64 KiB shared)
@@ -58,6 +71,9 @@ struct HybEngine {
     uint2 *pkh = nullptr, *pkl = nullptr;   // (theta*sigma)^j, two levels
     uint32_t *tl = nullptr, *th = nullptr, *thm = nullptr;                  // tau^s (low half, high half x sigma^M); th, thm no R
     uint2 *ht16 = nullptr, *iht16 = nullptr;   // k_hblock16 TT: the twiddles of the stages q = 256, 16 (hr16t), 4096 per prime
+    // k_hblock7: the powers a^m (m = 1 .. 7) of the radix-8 stages instead of hpw8: [(m - 1) 64 + u] (q = 64, a = w_512^u),
+    // [448 + (m - 1) 8 + j] (q = 8, a = w_64^j), 512 per prime
+    uint2 *ht7 = nullptr, *iht7 = nullptr;
     uint2 *ucb = nullptr, *ucq = nullptr;   // UC: (theta*sigma)^-qr F tau^-s0(qr) per row r, (theta*sigma)^-jj tau^(r_jj) per column
     uint2 *ub = nullptr, *uq = nullptr;   // hw2 UB: (theta*sigma)^-jb k R / M tau^-s_jb per block jb = 256 b, (theta*sigma)^-t tau^(r_t)
     // the full pack weights (small transforms: np M <= 2^20): pwa[c*M + j] = tau^s_j (theta*sigma)^j,
@@ -105,9 +121,37 @@ const uint32_t HYB_PRIMES[] = { 2147483647u, 2063597567u, 2046820351u, 196293427
                                 1769996287u, 1669332991u, 1635778559u, 1560281087u, 1518338047u, 1493172223u, 1468006399u,
                                 1392508927u, 1384120319u, 1283457023u, 1031798783u, 931135487u, 763363327u, 738197503u,
                                 654311423u, 578813951u };
+// the mixed length 7 * 2^19 (L | p + 1): the 31-bit primes c*7*2^19 - 1, largest first
+const uint32_t HYB_PRIMES7[] = { 2135949311u, 2106589183u, 2051538943u, 2025848831u, 1919418367u, 1860698111u, 1831337983u,
+                                 1805647871u, 1787297791u, 1732247551u, 1695547391u, 1651507199u, 1629487103u, 1596456959u,
+                                 1578106879u, 1574436863u, 1556086783u, 1541406719u, 1486356479u, 1479016447u, 1468006399u,
+                                 1442316287u, 1420296191u, 1357905919u, 1354235903u, 1321205759u, 1302855679u, 1299185663u,
+                                 1277165567u, 1225785343u, 1156055039u, 1145044991u, 1112014847u, 1082654719u, 1078984703u };
 
+// a length as lg | r << 8 (r = 0: 2^lg; r = 7: 7 * 2^lg)
+__host__ __device__ __forceinline__ size_t hsz(int x) { return (size_t)((x >> 8) ? (x >> 8) : 1) << (x & 255); }
 __host__ __device__ __forceinline__ uint64_t hpos(uint64_t x, uint64_t nd, int lgL) {   // e_x = ceil(x * nd / L)
-    return (x * nd + (((uint64_t)1 << lgL) - 1)) >> lgL;
+    const int lg = lgL & 255, r = lgL >> 8;
+    const uint64_t h = (x * nd + (((uint64_t)1 << lg) - 1)) >> lg;
+    if (r <= 1) return h;
+    // ceil(ceil(x nd / 2^lg) / r) = ceil(x nd / L); 32-bit division by the constant 7 when it fits (100M: h < 2.4e9)
+    if (r == 7) return h < 0xFFFFFFF0ull ? (uint64_t)(((uint32_t)h + 6u) / 7u) : (h + 6) / 7;
+    return (h + r - 1) / r;
+}
+__host__ __device__ __forceinline__ uint64_t hmodx(uint64_t x, int lgx) {   // x mod hsz(lgx)
+    const int lg = lgx & 255, r = lgx >> 8;
+    const uint64_t lo = x & (((uint64_t)1 << lg) - 1);
+    if (r <= 1) return lo;
+    const uint64_t hi = x >> lg;
+    if (r == 7) return ((hi >> 32) ? hi % 7 : (uint64_t)((uint32_t)hi % 7u)) << lg | lo;   // (32 bits: 100M hi < 2^25)
+    return ((hi % r) << lg) | lo;
+}
+__host__ __device__ __forceinline__ uint64_t hdivq(uint64_t j, int lgq) {   // j / hsz(lgq)
+    const int lg = lgq & 255, r = lgq >> 8;
+    const uint64_t h = j >> lg;
+    if (r <= 1) return h;
+    if (r == 7) return (h >> 32) ? h / 7 : (uint64_t)((uint32_t)h / 7u);
+    return h / r;
 }
 
 // ---- GF(p^2) on the card: uint2 {re, im}; a twiddle w is stored x R (Montgomery), cmul(a, w) = a*w
@@ -116,6 +160,16 @@ __device__ __forceinline__ uint2 csub(uint2 a, uint2 b, uint32_t p) { return mak
 // (x A + y B) / R mod p with one reduction: x, y, A < p < 2^31, B <= p, the sum < 2 p^2 < p R
 __device__ __forceinline__ uint32_t hdot(uint32_t x, uint32_t A, uint32_t y, uint32_t B, uint32_t p, uint32_t pv) {
     const uint64_t t = (uint64_t)x * A + (uint64_t)y * B;
+    const uint32_t m = (uint32_t)t * pv;
+    const uint32_t u = (uint32_t)((t + (uint64_t)m * p) >> 32);
+    return u >= p ? u - p : u;
+}
+// (x A + y B + z C) / R mod p with one reduction (hr7): x, y, z, A, B, C < p < 2^31, so t < 3 p^2 < 2^64; t >= p 2^32 ->
+// t - p 2^32 (< p 2^32 as 3p < 2^33), then REDC: 3 products a reduction instead of 3 reductions and 2 additions
+__device__ __forceinline__ uint32_t hdot3(uint32_t x, uint32_t A, uint32_t y, uint32_t B, uint32_t z, uint32_t C, uint32_t p,
+                                          uint32_t pv) {
+    uint64_t t = (uint64_t)x * A + (uint64_t)y * B + (uint64_t)z * C;
+    if ((uint32_t)(t >> 32) >= p) t -= (uint64_t)p << 32;
     const uint32_t m = (uint32_t)t * pv;
     const uint32_t u = (uint32_t)((t + (uint64_t)m * p) >> 32);
     return u >= p ? u - p : u;
@@ -186,23 +240,40 @@ __device__ __forceinline__ uint32_t hredc(int64_t d, uint32_t p, uint32_t pv, ui
     const uint32_t u = (uint32_t)((t + (uint64_t)m * p) >> 32);
     return u >= p ? u - p : u;
 }
-// d / R mod p of a wide digit |v| < 2^115 (16 B: lo, hi): v = hi 2^52 + lo52, lo52 / R by one reduction (< p + 2^20),
-// |hi| = a 2^32 + b: hi 2^52 / R = b c52 / R + a c84 / R by two mmul (c52 = 2^52, c84 = 2^84 mod p; mmul: a < 2^32
-// with b < p is enough). Digits of 84-96 bits (WIDE plans of 10-40M digits) need the c84 part.
+// d / R mod p of a wide digit |v| < 2^115 (16 B: lo, hi): v = hi 2^52 + t0 (t0 = the low 52 bits). |v| = a' 2^52 + t
+// with a' = hi, t = t0 (v >= 0) or a' = ~hi = -hi - 1, t = 2^52 - t0 (v < 0, t <= 2^52); a' = a 2^32 + b (a < 2^31),
+// c52 = 2^52, c84 = 2^84 mod p. One sum and one Montgomery reduction: S = t + b c52 + a c84 < 2^52 + 1.5 p 2^32
+// < 2 p 2^32; S >= p 2^32 -> S - p 2^32 (< p 2^32), REDC (S + m p < 2^64 as p < 2^31), the sign on the result (p - y).
+// No other constants than c52, c84 (the negated constants of the 12-04 version took 2 registers more in k_hcolf9: 8 B
+// spill, +17 us). The same canonical value as three reductions (t0, b c52, a c84) and two additions, bit for bit
+// (scratchpad hredc3_check.py: 1199394 random and edge values). Digits of 84-96 bits (WIDE plans of 10-40M digits) need
+// the c84 part.
+// 12-06: the wide digits are stored as sign + magnitude split at bit 52 (hdig_enc: x = |v| mod 2^52 | sign << 63,
+// y = |v| >> 52 < 2^63), written once by k_hcrtW / hyb_set, so the 7 packs of a digit (one per prime) no longer split
+// and negate it each: S = t + b c52 + a c84 with t = |v| mod 2^52, y = a 2^32 + b - the same bound and the same value
+// as before (scratchpad hredc_sm_check.py: 1773191 random and edge values, v / R mod p and the decoding)
+__host__ __device__ __forceinline__ void hdig_enc(i128 v, uint64_t& x, uint64_t& y) {
+    const bool neg = v < 0;
+    const u128 m = neg ? (u128)(-v) : (u128)v;
+    x = ((uint64_t)m & ((1ull << 52) - 1)) | ((uint64_t)neg << 63);
+    y = (uint64_t)(m >> 52);
+}
+__host__ __device__ __forceinline__ i128 hdig_dec(uint64_t x, uint64_t y) {
+    const i128 m = (i128)(((u128)y << 52) | (x & ((1ull << 52) - 1)));
+    return (x >> 63) ? -m : m;
+}
 __device__ __forceinline__ uint32_t hredc2(longlong2 v, uint32_t p, uint32_t pv, uint32_t c52, uint32_t c84) {
-    const uint64_t lo = (uint64_t)v.x, t = lo & ((1ull << 52) - 1);
-    const int64_t hi = (int64_t)(((uint64_t)v.y << 12) | (lo >> 52));
-    const uint32_t m = (uint32_t)t * pv;
-    uint32_t u = (uint32_t)((t + (uint64_t)m * p) >> 32);
-    u = u >= p ? u - p : u;
-    const uint64_t ah = hi < 0 ? 0 - (uint64_t)hi : (uint64_t)hi;
-    uint32_t y = madd(mmul((uint32_t)ah, c52, p, pv), mmul((uint32_t)(ah >> 32), c84, p, pv), p);
-    if (hi < 0 && y) y = p - y;
-    return madd(u, y, p);
+    const uint64_t x = (uint64_t)v.x, ah = (uint64_t)v.y;
+    uint64_t s = (x & ((1ull << 52) - 1)) + (uint64_t)(uint32_t)ah * c52 + (uint64_t)(uint32_t)(ah >> 32) * c84;
+    if ((uint32_t)(s >> 32) >= p) s -= (uint64_t)p << 32;
+    const uint32_t m = (uint32_t)s * pv;
+    const uint32_t u = (uint32_t)((s + (uint64_t)m * p) >> 32);
+    const uint32_t y = u >= p ? u - p : u;
+    return ((int64_t)x < 0 && y) ? p - y : y;
 }
 // ---- kernels; array c of np: a[c*M + j] (complex), the tables of prime c at c * (their size)
 struct HPK { const uint32_t *tl, *th, *thm; const uint2 *pkh, *pkl; uint64_t ndm; const uint2 *wa, *wb; };   // pack tables, ndm = (n+d) mod L; wa, wb: the full weights (or null)
-struct HUK { uint64_t ndm; const uint2 *ub, *uq, *ucb; int lgq; const uint4* uf; };   // unpack tables
+struct HUK { uint64_t ndm; const uint2 *ub, *uq, *ucb; int lgq; const uint4* uf; uint64_t d1 = 0; };   // unpack tables; d1 = (M ndm) mod L (the mixed length)
 // digits -> the weighted, twisted residue z_j of prime c (z_j above). WIDE: the digits 16 B (longlong2),
 // d / R by hredc2, d R = (d / R) R^3 / R
 template <bool WIDE = false> __device__ __forceinline__ uint2 hpackel(const int64_t* d, size_t j, unsigned c, const HP* hp,
@@ -611,18 +682,21 @@ constexpr int HC9_LGR = 9, HC9_R = 1 << HC9_LGR, HC9_N = HC9_R * HC_C, HC9_T = H
 constexpr size_t HC9_SHM = 2 * HC9_N * sizeof(uint32_t);   // 32 KiB dynamic
 // COLBENCH variants: CM 0 the kernel, 1 the memory + shared pattern alone, 2 the pack without the butterflies, 3 as 1
 // without the __syncthreads (timing only, the shared data races), 4 the loads and the stores alone (no shared memory:
-// rows g + 32i straight back); PF the L2 prefetch of the tile PF launches ahead (0 none, 1 the next tile - the kernel)
+// rows g + 32i straight back), 5 the arithmetic alone (the digits read from 4096 positions that stay in the L2, no
+// stores; the twiddle tables as in the kernel); PF the L2 prefetch of the tile PF launches ahead (0 none, 1 the next tile - the kernel)
 // TP: the twiddles of the next tile into the L2 too (T[256 uq + j], T[8/16/24 uq + j4], T[4 uq + jj]: the top levels,
 // 16 MB a prime, not in the L2 - otherwise 5 scattered DRAM loads a thread at the start of the butterflies)
+// CM 6 (COLBENCH): the arithmetic of the pack alone (as 5, without the butterflies)
 template <bool WIDE, int CM = 0, int PF = 1, int TP = 1> __global__ void __launch_bounds__(HC9_T, 2) k_hcolf9(uint2* a, const uint2* tw,
                                                                                                               int lgM, int np,
                                                                                                               const HP* hp,
                                                                                                               const int64_t* d, HPK pk) {
     constexpr bool NOAR = CM == 1 || CM == 3 || CM == 4;   // (no arithmetic)
+    constexpr bool AR = CM == 0 || CM == 5;                // (the butterflies)
     const longlong2* dw = reinterpret_cast<const longlong2*>(d);
     extern __shared__ uint32_t hcs[];
     uint32_t *sx = hcs, *sy = hcs + HC9_N;
-    const size_t M = (size_t)1 << lgM, q = M >> HC9_LGR;
+    const size_t M = hsz(lgM), q = M >> HC9_LGR;   // (mixed 7 * 2^18: q = 3584 columns)
     const unsigned uq = (unsigned)q, per = uq / HC_C, unp = (unsigned)np, ntl = per * unp;
     const unsigned col = threadIdx.x % HC_C, g = threadIdx.x / HC_C;   // g < 32
     for (unsigned tile = blockIdx.x; tile < ntl; tile += gridDim.x) {
@@ -632,10 +706,11 @@ template <bool WIDE, int CM = 0, int PF = 1, int TP = 1> __global__ void __launc
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
                 const size_t y = nj + (size_t)(g + 32 * i) * q;
+                if (CM == 5 || CM == 6) break;
                 if (WIDE) { l2pf(dw + y); l2pf(dw + y + M); }
                 else { l2pf(d + y); l2pf(d + y + M); }
             }
-            if (TP && CM == 0) {
+            if (TP && AR) {
                 const uint2* Tn = tw + (size_t)(nt % unp) * M + nj;
                 const size_t j4 = (size_t)(g & 7) * q;
                 l2pf(Tn + 256 * q + (size_t)g * q);
@@ -650,9 +725,10 @@ template <bool WIDE, int CM = 0, int PF = 1, int TP = 1> __global__ void __launc
         uint2* x = a + (size_t)c * M + jj;
         uint2 v[16];
         {   // the pack of rows g + 32i = complex j + i M/16 (as k_hcolf, rows g + 64i there: the same step)
-            const size_t L = M << 1, LH = L >> 11, MH = M >> 11, j = jj + (size_t)g * q, ul = L - 1;
-            const unsigned D = (unsigned)(((M >> 4) * pk.ndm) & ul), D1 = (unsigned)((M * pk.ndm) & ul);
-            unsigned s0 = (unsigned)((L - ((j * pk.ndm) & ul)) & ul);
+            const int xl = lgM + 1;   // (L as lg | r << 8; the mod L of a mixed length by hmodx)
+            const size_t L = M << 1, LH = L >> 11, MH = M >> 11, j = jj + (size_t)g * q;
+            const unsigned D = (unsigned)hmodx((M >> 4) * pk.ndm, xl), D1 = (unsigned)hmodx(M * pk.ndm, xl);
+            unsigned s0 = (unsigned)hmodx(L - hmodx(j * pk.ndm, xl), xl);
             const uint32_t* TL = pk.tl + c * 2048;
             const uint32_t w0 = mmul(mmul(pk.th[c * LH + (s0 >> 11)], TL[s0 & 2047], p, pv), hp->r3[c], p, pv);
             const uint2 z = cmul(pk.pkh[c * MH + (j >> 11)], pk.pkl[c * 2048 + (j & 2047)], p, pv);
@@ -662,7 +738,7 @@ template <bool WIDE, int CM = 0, int PF = 1, int TP = 1> __global__ void __launc
             uint2 W = make_uint2(mmul(z.x, w0, p, pv), mmul(z.y, w0, p, pv));
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                const size_t y = j + (size_t)i * (M >> 4);
+                const size_t y = (CM == 5 || CM == 6) ? ((j + (size_t)i * (M >> 4)) & 4095) : j + (size_t)i * (M >> 4);
                 if (NOAR) {   // (the same loads, no arithmetic)
                     v[i] = WIDE ? make_uint2((uint32_t)dw[y].x ^ (uint32_t)dw[y].y, (uint32_t)dw[y + M].x ^ (uint32_t)dw[y + M].y)
                                 : make_uint2((uint32_t)d[y], (uint32_t)d[y + M]);
@@ -675,7 +751,7 @@ template <bool WIDE, int CM = 0, int PF = 1, int TP = 1> __global__ void __launc
                 if (i < 15) {
                     W = cmul(W, SD, p, pv);
                     if (s0 < D) W = make_uint2(madd(W.x, W.x, p), madd(W.y, W.y, p));
-                    s0 = (s0 + (unsigned)L - D) & (unsigned)ul;
+                    s0 = s0 >= D ? s0 - D : s0 + (unsigned)L - D;   // (s0 - D) mod L
                 }
             }
         }
@@ -684,21 +760,21 @@ template <bool WIDE, int CM = 0, int PF = 1, int TP = 1> __global__ void __launc
             for (int i = 0; i < 16; ++i) x[(size_t)(g + 32 * i) * q] = v[i];
             continue;
         }
-        if (CM == 0) hr16f<false>(v, T, 32 * uq, jj + g * uq, p, pv);
+        if (AR) hr16f<false>(v, T, 32 * uq, jj + g * uq, p, pv);
 #pragma unroll
         for (int i = 0; i < 16; ++i) { const unsigned k = hcsw(g + 32 * i, col); sx[k] = v[i].x; sy[k] = v[i].y; }
         if (CM != 3) __syncthreads();
         {   // radix-4: rows r0 + 8i, the levels 16 and 8 rows (as k_hdif4 with q = 8 uq)
             const unsigned q4 = 8 * uq, j4 = jj + (g & 7) * uq;
             uint2 t1 = make_uint2(0, 0), t2 = t1, t3 = t1;
-            if (CM == 0) { t1 = T[q4 + j4]; t2 = T[2 * q4 + j4]; t3 = T[3 * q4 + j4]; }
+            if (AR) { t1 = T[q4 + j4]; t2 = T[2 * q4 + j4]; t3 = T[3 * q4 + j4]; }
 #pragma unroll
             for (int h = 0; h < 4; ++h) {
                 const unsigned gi = g + 32 * h, r0 = (gi >> 3) * 32 + (gi & 7);
                 uint2 u[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { const unsigned k = hcsw(r0 + 8 * i, col); u[i] = make_uint2(sx[k], sy[k]); }
-                if (CM == 0) {
+                if (AR) {
                     cdif(u[0], u[2], t2, p, pv);
                     cdif(u[1], u[3], t3, p, pv);
                     cdif(u[0], u[1], t1, p, pv);
@@ -710,26 +786,31 @@ template <bool WIDE, int CM = 0, int PF = 1, int TP = 1> __global__ void __launc
         }
         if (CM != 3) __syncthreads();
         uint2 w[8];
-        if (CM == 0) hpw8(w, T[4 * uq + jj], p, pv);
+        if (AR) hpw8(w, T[4 * uq + jj], p, pv);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const unsigned r0 = 8 * (g + 32 * h);
             hc_rd8(sx, sy, v, r0, 1, col);
-            if (CM == 0) hr8w<false>(v, T, w, p, pv);
+            if (AR) hr8w<false>(v, T, w, p, pv);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) x[(size_t)(r0 + i) * q] = v[i];
+            for (int i = 0; i < 8; ++i)
+                if ((CM != 5 && CM != 6) || v[i].x == 0xFFFFFFFFu) x[(size_t)(r0 + i) * q] = v[i];   // (CM 5, 6: never, values < p)
         }
         if (CM != 3) __syncthreads();   // (the next tile writes the shared planes)
     }
 }
 // gr0, ngr (LOTR_GPU_L2ORD=3): only the column groups gr0 .. gr0 + ngr - 1 (8 columns each; ngr 0 = all)
-template <int TP = 1> __global__ void __launch_bounds__(HC9_T, 2) k_hcoli9(uint2* a, const uint2* itw, int lgM, int np,
+// CM (COLBENCH only): 5 the arithmetic alone (the inputs read from rows 0..7 of the tile's columns, which stay in the
+// L2, no stores; the twiddle tables and the column factor as in the kernel), 1 the memory + shared pattern alone (no
+// arithmetic, no twiddle loads), 6 as 1 without the L2 prefetch of the next tile
+template <int TP = 1, int CM = 0> __global__ void __launch_bounds__(HC9_T, 2) k_hcoli9(uint2* a, const uint2* itw, int lgM, int np,
                                                                            const HP* hp, const uint2* ucq, unsigned c0,
                                                                            unsigned gr0 = 0, unsigned ngr = 0, unsigned po = 0) {
     // po (LOTR_GPU_L2ORD=3): the prime as the OUTER tile index (one prime after the other: the coli of the chunks; 0 = inner)
+    constexpr bool AR = CM != 1 && CM != 6;   // (the arithmetic and its tables)
     extern __shared__ uint32_t hcs[];
     uint32_t *sx = hcs, *sy = hcs + HC9_N;
-    const size_t M = (size_t)1 << lgM, q = M >> HC9_LGR;
+    const size_t M = hsz(lgM), q = M >> HC9_LGR;
     const unsigned uq = (unsigned)q, per = ngr ? ngr : uq / HC_C, unp = (unsigned)np, ntl = per * unp;
     const unsigned col = threadIdx.x % HC_C, g = threadIdx.x / HC_C;   // g < 32
     for (unsigned tile = blockIdx.x; tile < ntl; tile += gridDim.x) {
@@ -738,8 +819,9 @@ template <int TP = 1> __global__ void __launch_bounds__(HC9_T, 2) k_hcoli9(uint2
         if (nt < ntl) {
             const size_t nc = c0 + (po ? nt / per : nt % unp), nj = (gr0 + (po ? nt % per : nt / unp)) * HC_C + col;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) l2pf(a + nc * M + nj + (size_t)(8 * (g + 32 * (i >> 3)) + (i & 7)) * q);
-            if (TP) {   // (the twiddles and the column factor of the next tile, as k_hcolf9)
+            for (int i = 0; i < 16; ++i)
+                if (CM != 5 && CM != 6) l2pf(a + nc * M + nj + (size_t)(8 * (g + 32 * (i >> 3)) + (i & 7)) * q);
+            if (TP && AR) {   // (the twiddles and the column factor of the next tile, as k_hcolf9)
                 const uint2* Tn = itw + nc * M + nj;
                 const size_t j4 = (size_t)(g & 7) * q;
                 l2pf(Tn + 4 * q);
@@ -755,30 +837,38 @@ template <int TP = 1> __global__ void __launch_bounds__(HC9_T, 2) k_hcoli9(uint2
         uint2* x = a + (size_t)c * M + jj;
         uint2 v[16];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) v[i] = x[(size_t)(8 * (g + 32 * (i >> 3)) + (i & 7)) * q];   // rows 8 gi + i
+        for (int i = 0; i < 16; ++i)   // rows 8 gi + i (CM 5: rows 0..7)
+            v[i] = x[(size_t)(CM == 5 ? (i & 7) : 8 * (g + 32 * (i >> 3)) + (i & 7)) * q];
         uint2 w[8];
-        const uint2 cf = ucq[c * uq + jj];
-        hpw8c(w, T[4 * uq + jj], cf, p, pv);
+        if (AR) {
+            const uint2 cf = ucq[c * uq + jj];
+            hpw8c(w, T[4 * uq + jj], cf, p, pv);
+        }
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            v[8 * h] = cmul(v[8 * h], w[0], p, pv);
-            hr8w<true>(v + 8 * h, T, w, p, pv);
+            if (AR) {
+                v[8 * h] = cmul(v[8 * h], w[0], p, pv);
+                hr8w<true>(v + 8 * h, T, w, p, pv);
+            }
             hc_wr8(sx, sy, v + 8 * h, 8 * (g + 32 * h), 1, col);
         }
         __syncthreads();
         {   // radix-4 inverse: rows r0 + 8i, the levels 8 and 16 rows (as k_hdit4 with q = 8 uq)
             const unsigned q4 = 8 * uq, j4 = jj + (g & 7) * uq;
-            const uint2 t1 = T[q4 + j4], t2 = T[2 * q4 + j4], t3 = T[3 * q4 + j4];
+            uint2 t1 = make_uint2(0, 0), t2 = t1, t3 = t1;
+            if (AR) { t1 = T[q4 + j4]; t2 = T[2 * q4 + j4]; t3 = T[3 * q4 + j4]; }
 #pragma unroll
             for (int h = 0; h < 4; ++h) {
                 const unsigned gi = g + 32 * h, r0 = (gi >> 3) * 32 + (gi & 7);
                 uint2 u[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { const unsigned k = hcsw(r0 + 8 * i, col); u[i] = make_uint2(sx[k], sy[k]); }
-                cdit(u[0], u[1], t1, p, pv);
-                cdit(u[2], u[3], t1, p, pv);
-                cdit(u[0], u[2], t2, p, pv);
-                cdit(u[1], u[3], t3, p, pv);
+                if (AR) {
+                    cdit(u[0], u[1], t1, p, pv);
+                    cdit(u[2], u[3], t1, p, pv);
+                    cdit(u[0], u[2], t2, p, pv);
+                    cdit(u[1], u[3], t3, p, pv);
+                }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { const unsigned k = hcsw(r0 + 8 * i, col); sx[k] = u[i].x; sy[k] = u[i].y; }
             }
@@ -786,9 +876,10 @@ template <int TP = 1> __global__ void __launch_bounds__(HC9_T, 2) k_hcoli9(uint2
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < 16; ++i) { const unsigned k = hcsw(g + 32 * i, col); v[i] = make_uint2(sx[k], sy[k]); }
-        hdit16v(v, T, 32 * uq, jj + g * uq, p, pv);
+        if (AR) hdit16v(v, T, 32 * uq, jj + g * uq, p, pv);
 #pragma unroll
-        for (int i = 0; i < 16; ++i) x[(size_t)(g + 32 * i) * q] = v[i];
+        for (int i = 0; i < 16; ++i)
+            if (CM != 5 || v[i].x == 0xFFFFFFFFu) x[(size_t)(g + 32 * i) * q] = v[i];   // (CM 5: never, values < p)
         __syncthreads();
     }
 }
@@ -988,10 +1079,14 @@ __device__ __forceinline__ void hs16_wr(uint32_t* sx, uint32_t* sy, const uint2*
 }
 // the twiddles of the stages q = 256 and 16 from ht / iht (hr16t);
 // b0: the first block (one prime a launch for LOTR_GPU_L2ORD, else 0)
+// MODE 0: square, 1: forward only (the operands of a product), 2: inverse only; P-1 (the stored transforms of
+// gpu_fwd, in the layout MODE 1 writes): 3 = times t1, 4 = times (t1 - t2) - the product in one pass instead of
+// forward, k_hpmul(d), inverse (two passes over a and the separate pointwise pass less)
 template <int MODE> __global__ void __launch_bounds__(256, 3) k_hblock16(uint2* a, const uint2* tw,
                                                                                   const uint2* itw, int lgM, const HP* hp,
                                                                                   unsigned pfd, const uint2* ht,
-                                                                                  const uint2* iht, unsigned b0) {
+                                                                                  const uint2* iht, unsigned b0,
+                                                                                  const uint2* t1, const uint2* t2) {
     __shared__ uint32_t sx[4096], sy[4096];
     const size_t M = (size_t)1 << lgM;
     const unsigned nb = (unsigned)(M >> 12), bi = b0 + blockIdx.x;
@@ -1034,6 +1129,12 @@ template <int MODE> __global__ void __launch_bounds__(256, 3) k_hblock16(uint2* 
 #pragma unroll
         for (int i = 0; i < 16; ++i) v[i] = csq(v[i], p, pv);
     }
+    if (MODE == 3 || MODE == 4) {
+        const size_t o = c * M + ((size_t)b << 12) + 16 * r;
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            v[i] = cmul(v[i], MODE == 3 ? t1[o + i] : csub(t1[o + i], t2[o + i], p), p, pv);
+    }
     hr16low<true>(v, IT, p, pv);
     hs16_wr(sx, sy, v, 16 * r, 1);   // (the own 16 values of stage 3: no barrier needed before)
     __syncthreads();
@@ -1045,6 +1146,183 @@ template <int MODE> __global__ void __launch_bounds__(256, 3) k_hblock16(uint2* 
     hr16t<true>(v, IT, IHT + r, 256, p, pv);
 #pragma unroll
     for (int i = 0; i < 16; ++i) g[r + 256 * i] = v[i];
+}
+// ---- the mixed length 7 * 2^18 complex (plan 13, 100M): the column pass of 512 rows (k_hcolf9 / k_hcoli9, q = 3584
+// columns) + k_hblock7: a block = 3584 = 7 x 512 contiguous values of one prime, the DFT of root W = w_3584 (decimation in
+// frequency): n = j + 512 m (j < 512, m < 7), y_k1[j] = W^(j k1) sum_m x[j + 512 m] w7^(m k1) (w7 = W^512), then the
+// 512-point DFT of root W^7 = w_512 of each y_k1 (radix-8 x 3, as the column pass: hr8w / hr8low), y_k1 at 512 k1.
+// The inverse = the same network in reverse with the inverse roots (7 x 512 = M / 2^18 of the 1 / M of the unpack).
+// Tables (tw / itw of the prime): tw[hh + j] = w_2hh^j for hh = 1 .. 256 and 3584 .. M/2 (the column levels), and the
+// radix-7 twiddles W^(j m) at tw[512 m + j] (m = 1 .. 6: exactly the free entries 512 .. 3583).
+// hr7: y_k = sum_n x_n w^(nk) by the pairs n, 7-n: a_n = x_n + x_(7-n), b_n = x_n - x_(7-n); w^m + w^-m = 2 c_m and
+// w^m - w^-m = 2 i s_m with c_m, s_m in F_p, so y_k = A_k + i B_k, y_(7-k) = A_k - i B_k, A_k = x_0 + sum a_n c(nk),
+// B_k = sum b_n s(nk) (c(7-m) = c(m), s(7-m) = -s(m)): 36 products for 7 values. INV: w^-1 (s -> -s).
+template <bool INV> __device__ __forceinline__ void hr7(uint2* v, const HP* hp, unsigned c, uint32_t p, uint32_t pv) {
+    const uint32_t c1 = hp->c7[c][0], c2 = hp->c7[c][1], c3 = hp->c7[c][2];
+    uint32_t s1 = hp->s7[c][0], s2 = hp->s7[c][1], s3 = hp->s7[c][2];
+    if (INV) { s1 = msub(0, s1, p); s2 = msub(0, s2, p); s3 = msub(0, s3, p); }
+    const uint32_t n1 = msub(0, s1, p), n3 = msub(0, s3, p);   // -s1, -s3
+    const uint2 x0 = v[0];
+    uint2 a[3], b[3];
+#pragma unroll
+    for (int n = 1; n <= 3; ++n) { a[n - 1] = cadd(v[n], v[7 - n], p); b[n - 1] = csub(v[n], v[7 - n], p); }
+    // k = 1: c(1, 2, 3), s(1, 2, 3); k = 2: c(2, 4, 6) = (c2, c3, c1), s = (s2, -s3, -s1); k = 3: c(3, 6, 9) = (c3, c1, c2),
+    // s = (s3, -s1, s2). Each sum of 3 products by hdot3 (one reduction)
+    const uint32_t CA[3][3] = { { c1, c2, c3 }, { c2, c3, c1 }, { c3, c1, c2 } };
+    const uint32_t SB[3][3] = { { s1, s2, s3 }, { s2, n3, n1 }, { s3, n1, s2 } };
+    uint2 y[7];
+    y[0] = cadd(cadd(x0, a[0], p), cadd(a[1], a[2], p), p);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const uint2 A = make_uint2(madd(x0.x, hdot3(a[0].x, CA[k][0], a[1].x, CA[k][1], a[2].x, CA[k][2], p, pv), p),
+                                   madd(x0.y, hdot3(a[0].y, CA[k][0], a[1].y, CA[k][1], a[2].y, CA[k][2], p, pv), p));
+        const uint2 B = make_uint2(hdot3(b[0].x, SB[k][0], b[1].x, SB[k][1], b[2].x, SB[k][2], p, pv),
+                                   hdot3(b[0].y, SB[k][0], b[1].y, SB[k][1], b[2].y, SB[k][2], p, pv));
+        y[k + 1] = make_uint2(msub(A.x, B.y, p), madd(A.y, B.x, p));   // A + i B
+        y[6 - k] = make_uint2(madd(A.x, B.y, p), msub(A.y, B.x, p));   // A - i B
+    }
+#pragma unroll
+    for (int i = 0; i < 7; ++i) v[i] = y[i];
+}
+// bank = low 5 bits ^ (bits 5..7 at 0) ^ (bits 6..7 at 3): the accesses j + 64i (stage q = 64), 64G + j + 8i (q = 8),
+// 8u + i (q = 1) and j (radix 7) of a warp hit 32 banks (a bijection: only the low 5 bits change, from bits above)
+__device__ __forceinline__ unsigned hsw7(unsigned x) { return x ^ ((x >> 5) & 7) ^ (((x >> 6) & 3) << 3); }
+// MODE as k_hblock16 (0 square, 1 forward only, 2 inverse only, 3 x t1, 4 x (t1 - t2)); MODE 1 writes the values at
+// 512 s + 8u + i (group gi = 64 s + u < 448), the layout MODE 2 / 3 / 4 read. NT threads: the radix-7 groups j < 512
+// and the radix-8 groups gi < 448 (7 x 64) in turn (j, gi = t, t + NT, ..). NT = 256 (default): 3 blocks per SM
+// (10752 values in flight, up to 85 registers); NT = 512 (LOTR_GPU_B7=512): 2 blocks per SM (7168 values in flight,
+// measured 12-03: block 335 us vs the 260 the data alone would take). 28 KB shared.
+// CM (COLBENCH only): 1 = the same loads, stores, shared traffic and barriers without the arithmetic
+template <int MODE, int NT = 256, int CM = 0> __global__ void __launch_bounds__(NT, NT == 256 ? 3 : 2) k_hblock7(uint2* a, const uint2* tw,
+                                                                                                const uint2* itw, int lgM,
+                                                                                                const HP* hp, unsigned pfd,
+                                                                                                unsigned b0, const uint2* t1,
+                                                                                                const uint2* t2, const uint2* ht,
+                                                                                                const uint2* iht) {
+    __shared__ uint32_t sx[3584], sy[3584];
+    const size_t M = hsz(lgM);
+    const unsigned nb = (unsigned)(M / 3584), bi = b0 + blockIdx.x, t = threadIdx.x;
+    if (pfd && blockIdx.x + pfd < gridDim.x)   // 224 lines of 128 B
+        for (unsigned x = t; x < 224; x += NT) {
+            const unsigned bn = bi + pfd;
+            l2pf(a + (size_t)(bn / nb) * M + (size_t)(bn % nb) * 3584 + x * 16);
+        }
+    const unsigned c = bi / nb, b = bi % nb;
+    const uint32_t p = hp->p[c], pv = hp->pv[c];
+    const uint2* T = tw + c * M;
+    const uint2* IT = itw + c * M;
+    uint2* g = a + c * M + (size_t)b * 3584;
+    const uint2* HT = ht + c * 512;   // (HybEngine::ht7: the powers a^m of the radix-8 stages)
+    const uint2* IHT = iht + c * 512;
+    uint2 v[8], w[8];
+    auto pw7 = [&](const uint2* X, unsigned s) {
+#pragma unroll
+        for (int m = 1; m < 8; ++m) w[m] = X[(m - 1) * s];
+    };
+    auto rd = [&](unsigned s5, unsigned x) { const unsigned k = s5 + hsw7(x); return make_uint2(sx[k], sy[k]); };
+    auto wr = [&](unsigned s5, unsigned x, uint2 z) { const unsigned k = s5 + hsw7(x); sx[k] = z.x; sy[k] = z.y; };
+    if (MODE != 2) {
+#pragma unroll 1
+        for (unsigned j = t; j < 512; j += NT) {
+#pragma unroll
+            for (int m = 0; m < 7; ++m) v[m] = g[j + 512 * m];
+            if (CM == 0) {
+                hr7<false>(v, hp, c, p, pv);
+#pragma unroll
+                for (int m = 1; m < 7; ++m) v[m] = cmul(v[m], T[512 * m + j], p, pv);
+            }
+#pragma unroll
+            for (int m = 0; m < 7; ++m) { const unsigned k = 512 * m + hsw7(j); sx[k] = v[m].x; sy[k] = v[m].y; }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (unsigned gi = t; gi < 448; gi += NT) {   // radix 8 at q = 64: x[u + 64i], a = w_512^u
+            const unsigned s5 = (gi >> 6) * 512, u = gi & 63;
+            pw7(HT + u, 64);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = rd(s5, u + 64 * i);
+            if (CM == 0) hr8w<false>(v, T, w, p, pv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) wr(s5, u + 64 * i, v[i]);
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (unsigned gi = t; gi < 448; gi += NT) {   // q = 8: x[64G + j8 + 8i], a = w_64^j8
+            const unsigned s5 = (gi >> 6) * 512, G = (gi & 63) >> 3, j8 = gi & 7;
+            pw7(HT + 448 + j8, 8);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = rd(s5, 64 * G + j8 + 8 * i);
+            if (CM == 0) hr8w<false>(v, T, w, p, pv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) wr(s5, 64 * G + j8 + 8 * i, v[i]);
+        }
+        __syncthreads();
+    }
+    // q = 1 forward, the pointwise step, q = 1 inverse: the own 8 values of each group (no barrier between)
+#pragma unroll 1
+    for (unsigned gi = t; gi < 448; gi += NT) {
+        const unsigned s5 = (gi >> 6) * 512, u = gi & 63;
+        if (MODE != 2) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = rd(s5, 8 * u + i);
+            if (CM == 0) hr8low<false>(v, T, p, pv);
+        }
+        if (MODE == 1) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) g[s5 + 8 * u + i] = v[i];
+            continue;
+        }
+        if (MODE == 2)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = g[s5 + 8 * u + i];
+        if (MODE == 0)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = CM ? v[i] : csq(v[i], p, pv);
+        if (MODE == 3 || MODE == 4) {
+            const size_t o = c * M + (size_t)b * 3584 + s5 + 8 * u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = cmul(v[i], MODE == 3 ? t1[o + i] : csub(t1[o + i], t2[o + i], p), p, pv);
+        }
+        if (CM == 0) hr8low<true>(v, IT, p, pv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wr(s5, 8 * u + i, v[i]);
+    }
+    if (MODE == 1) return;
+    __syncthreads();
+#pragma unroll 1
+    for (unsigned gi = t; gi < 448; gi += NT) {
+        const unsigned s5 = (gi >> 6) * 512, G = (gi & 63) >> 3, j8 = gi & 7;
+        pw7(IHT + 448 + j8, 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = rd(s5, 64 * G + j8 + 8 * i);
+        if (CM == 0) hr8w<true>(v, IT, w, p, pv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wr(s5, 64 * G + j8 + 8 * i, v[i]);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (unsigned gi = t; gi < 448; gi += NT) {
+        const unsigned s5 = (gi >> 6) * 512, u = gi & 63;
+        pw7(IHT + u, 64);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = rd(s5, u + 64 * i);
+        if (CM == 0) hr8w<true>(v, IT, w, p, pv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wr(s5, u + 64 * i, v[i]);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (unsigned j = t; j < 512; j += NT) {
+#pragma unroll
+        for (int m = 0; m < 7; ++m) { const unsigned k = 512 * m + hsw7(j); v[m] = make_uint2(sx[k], sy[k]); }
+        if (CM == 0) {
+#pragma unroll
+            for (int m = 1; m < 7; ++m) v[m] = cmul(v[m], IT[512 * m + j], p, pv);
+            hr7<true>(v, hp, c, p, pv);
+        }
+#pragma unroll
+        for (int m = 0; m < 7; ++m) g[j + 512 * m] = v[m];
+    }
 }
 // k_hblock11 (the wide digits: 2^21 complex = 10 column levels + 11 here): 2048 values a transform as radix-16
 // (q = 128), radix-16 (q = 8) and 2 x radix-8 (q = 1); 128 threads x 16 values, two transforms a block of 256 (32 KB, as
@@ -1062,7 +1340,8 @@ __device__ __forceinline__ void hs11_wr(uint32_t* sx, uint32_t* sy, const uint2*
 }
 template <int MODE> __global__ void __launch_bounds__(256, 3) k_hblock11(uint2* a, const uint2* tw, const uint2* itw,
                                                                          int lgM, const HP* hp, unsigned pfd,
-                                                                         const uint2* ht, const uint2* iht, unsigned b0) {
+                                                                         const uint2* ht, const uint2* iht, unsigned b0,
+                                                                         const uint2* t1, const uint2* t2) {   // (MODE as k_hblock16)
     __shared__ uint32_t sxa[4096], sya[4096];
     const size_t M = (size_t)1 << lgM;
     const unsigned nb = (unsigned)(M >> 11), hb = threadIdx.x >> 7, r = threadIdx.x & 127, tb = (b0 + blockIdx.x) * 2 + hb;
@@ -1107,6 +1386,12 @@ template <int MODE> __global__ void __launch_bounds__(256, 3) k_hblock11(uint2* 
 #pragma unroll
         for (int i = 0; i < 16; ++i) v[i] = csq(v[i], p, pv);
     }
+    if (MODE == 3 || MODE == 4) {
+        const size_t o = c * M + ((size_t)b << 11) + 16 * r;
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            v[i] = cmul(v[i], MODE == 3 ? t1[o + i] : csub(t1[o + i], t2[o + i], p), p, pv);
+    }
     hr8low<true>(v, IT, p, pv);
     hr8low<true>(v + 8, IT, p, pv);
     hs11_wr(sx, sy, v, 16 * r, 1);   // (the own 16 values of stage 3: no barrier needed before)
@@ -1121,10 +1406,17 @@ template <int MODE> __global__ void __launch_bounds__(256, 3) k_hblock11(uint2* 
     for (int i = 0; i < 16; ++i) g[r + 128 * i] = v[i];
 }
 __global__ void k_hpmul(uint2* a, const uint2* b, int lgM, int np, const HP* hp) {   // a*b / R (as k_pmul)
-    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-    if (t >= ((size_t)np << lgM)) return;
-    const unsigned c = (unsigned)(t >> lgM);
+    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x, M = hsz(lgM);
+    if (t >= (size_t)np * M) return;
+    const unsigned c = (unsigned)((lgM >> 8) ? t / M : t >> lgM);
     a[t] = cmul(a[t], b[t], hp->p[c], hp->pv[c]);
+}
+__global__ void k_hpmuld(uint2* a, const uint2* x, const uint2* y, int lgM, int np, const HP* hp) {   // a * (x - y) / R (P-1)
+    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x, M = hsz(lgM);
+    if (t >= (size_t)np * M) return;
+    const unsigned c = (unsigned)((lgM >> 8) ? t / M : t >> lgM);
+    const uint32_t p = hp->p[c];
+    a[t] = cmul(a[t], csub(x[t], y[t], p), p, hp->pv[c]);
 }
 // unpack + CRT of complex position j (the unpack fused into the CRT): w_j (re) and w_(j+M) (im) = -k * c / a (untwist,
 // unweight, k / M and the R of the square; HUK tables), Garner over the np primes
@@ -1140,19 +1432,32 @@ template <int NP, int UM = 2, bool GARNER = true> __device__ __forceinline__ voi
                                                                                          const HP* hp, int lgL,
                                                                                          const HUK& uk, uint32_t* t0,
                                                                                          uint32_t* t1) {
-    const size_t L = (size_t)1 << lgL, M = L >> 1;
-    const size_t s0 = (L - ((j * uk.ndm) & (L - 1))) & (L - 1);
-    const bool hv = s0 < ((M * uk.ndm) & (L - 1));
-    const uint32_t ul = (uint32_t)(L - 1), nm = (uint32_t)uk.ndm;   // (UB: mod L in 32 bits, L <= 2^32)
-    const size_t sm = UM == 3 ? ((size_t)1 << uk.lgq) - 1 : 255;
-    const uint32_t sb = (0u - (uint32_t)(j & ~sm) * nm) & ul, rt = ((uint32_t)(j & sm) * nm) & ul;
-    const bool hw = sb < rt;
+    const size_t L = hsz(lgL), M = L >> 1;
+    bool hv, hw;
+    size_t jq = 0, mq = 0;   // (UC: the row j / q of the column pass, the rows M / q)
+    if (UM == 3) { jq = hdivq(j, uk.lgq); mq = hdivq(M, uk.lgq); }
+    if (lgL >> 8) {   // the mixed length (k_hblock7): mod L by hmodx; UC: j = q jq + t
+        // s0(j) = (s0(jb) - r_t) mod L, so s0(jb) < r_t (the halving) <=> s0(j) > s0(jb): two reductions, d1 from the host
+        const uint64_t r0 = hmodx(j * uk.ndm, lgL), s0 = r0 ? L - r0 : 0;
+        hv = s0 < uk.d1;
+        const uint64_t jb = UM == 3 ? jq * hsz(uk.lgq) : j & ~(size_t)255;
+        const uint64_t rb = hmodx(jb * uk.ndm, lgL), sb = rb ? L - rb : 0;
+        hw = s0 > sb;
+    }
+    else {
+        const size_t s0 = (L - ((j * uk.ndm) & (L - 1))) & (L - 1);
+        hv = s0 < ((M * uk.ndm) & (L - 1));
+        const uint32_t ul = (uint32_t)(L - 1), nm = (uint32_t)uk.ndm;   // (UB: mod L in 32 bits, L <= 2^32)
+        const size_t sm = UM == 3 ? ((size_t)1 << (uk.lgq & 255)) - 1 : 255;
+        const uint32_t sb = (0u - (uint32_t)(j & ~sm) * nm) & ul, rt = ((uint32_t)(j & sm) * nm) & ul;
+        hw = sb < rt;
+    }
 #pragma unroll
     for (int i = 0; i < NP; ++i) {
         const uint32_t p = hp->p[i], pv = hp->pv[i];
         uint2 z;
         if (UM == 4) z = a[i * M + j];
-        else if (UM == 3) z = cmul(a[i * M + j], uk.ucb[i * (M >> uk.lgq) + (j >> uk.lgq)], p, pv);
+        else if (UM == 3) z = cmul(a[i * M + j], uk.ucb[i * mq + jq], p, pv);
         else {
             const uint2 tw = cmul(uk.ub[i * (M >> 8) + (j >> 8)], uk.uq[i * 256 + (j & 255)], p, pv);
             z = cmul(a[i * M + j], tw, p, pv);
@@ -1182,17 +1487,21 @@ template <int NP, int UM = 2, bool GARNER = true> __device__ __forceinline__ voi
     }
 }
 // the CRT by a fractional estimate (instead of Garner's NP(NP-1)/2 steps and the Horner sum): y_i = u_i c_i mod p_i
-// (c_i = (P/p_i)^-1 mod p_i), w = sum y_i P/p_i - k P with k = round(sum y_i / p_i) in double: w comes centered
-// (|w| / P far below 0.5, the double error ~2^-49; exact up to |w| = 0.49 P); 32 x 32 -> 64 products over NL words
-// of 32 bits; x = w in 4 words of 64 bits (two's complement)
+// (c_i = (P/p_i)^-1 mod p_i), w = sum y_i P/p_i - k P with k = round(sum y_i / p_i): w comes centered. k in fixed point
+// 2^60 on the integer units (fi = round(2^60 / p_i), |fi - 2^60/p_i| <= 1/2: the error of the sum < NP 2^30 / 2^60
+// < 2^-27, exact up to |w| = (0.5 - 2^-27) P; sum < NP 2^60 < 2^63), not in double (FP64 at 1/64 of the rate on the
+// GeForce cards: 7 conversions + 7 FMA a value; scratchpad crtfix_check.py: 1146481 values up to 0.49 P, 0 differences).
+// 32 x 32 -> 64 products over NL words of 32 bits, P/p_i < 2^(31 (NP-1)): NQ words (the rest of the row only the
+// carry); x = w in 4 words of 64 bits (two's complement)
 template <int NP> __device__ __forceinline__ void hcrtf(const uint32_t* u, const HP* hp, const HF& F, uint64_t* x) {
     constexpr int NL = (31 * NP + 3) / 32 + 1;   // sum y_i P/p_i < NP P < 2^(31 NP + 3)
+    constexpr int NQ = (31 * (NP - 1) + 31) / 32;   // the words of P/p_i
     uint32_t y[NP], acc[NL];
-    double f = 0;
+    uint64_t f = 0;
 #pragma unroll
     for (int i = 0; i < NP; ++i) {
         y[i] = mmul(u[i], F.ci[i], hp->p[i], hp->pv[i]);
-        f = fma((double)y[i], F.ip[i], f);
+        f += (uint64_t)y[i] * F.fi[i];
     }
 #pragma unroll
     for (int l = 0; l < NL; ++l) acc[l] = 0;
@@ -1201,12 +1510,12 @@ template <int NP> __device__ __forceinline__ void hcrtf(const uint32_t* u, const
         uint64_t c = 0;
 #pragma unroll
         for (int l = 0; l < NL; ++l) {
-            const uint64_t t = (uint64_t)y[i] * F.Q[i][l] + acc[l] + c;
+            const uint64_t t = (l < NQ ? (uint64_t)y[i] * F.Q[i][l] : 0) + acc[l] + c;
             acc[l] = (uint32_t)t;
             c = t >> 32;
         }
     }
-    const uint32_t kq = __double2uint_rn(f);
+    const uint32_t kq = (uint32_t)((f + (1ull << 59)) >> 60);
     uint32_t c = 0, bw = 0;
 #pragma unroll
     for (int l = 0; l < NL; ++l) {   // acc -= kq P
@@ -1454,8 +1763,9 @@ template <int NP> __device__ __forceinline__ void hgsum4(const uint32_t* t, cons
         for (int l = 0; l < 4; ++l) x[l] = y[l];
     }
 }
-// bits sh .. sh+b-1 of w (b < 128), or with top everything from sh up, signed (|w >> sh| < 2^127); 0 <= sh <= 255
-__device__ __forceinline__ i128 hbits4(const uint64_t* w, unsigned sh, int b, bool top) {
+// bits sh .. sh+b-1 of w (b < 128), or with top everything from sh up, signed (|w >> sh| < 2^127); 0 <= sh <= 255.
+// F: b >= 64 (the digits of the WIDE plans of 100M: 90-91 bits) masks the high word alone (the same value)
+template <bool F = false> __device__ __forceinline__ i128 hbits4(const uint64_t* w, unsigned sh, int b, bool top) {
     const uint64_t sg = (uint64_t)((int64_t)w[3] >> 63);
     const unsigned li = sh >> 6, bt = sh & 63;
     uint64_t z[3];
@@ -1463,6 +1773,7 @@ __device__ __forceinline__ i128 hbits4(const uint64_t* w, unsigned sh, int b, bo
     for (int i = 0; i < 3; ++i) z[i] = li + i < 4 ? w[li + i] : sg;
     const uint64_t r0 = bt ? (z[0] >> bt) | (z[1] << (64 - bt)) : z[0];
     const uint64_t r1 = bt ? (z[1] >> bt) | (z[2] << (64 - bt)) : z[1];
+    if (F && !top && b >= 64) return (i128)(((u128)(r1 & ((1ull << (b - 64)) - 1)) << 64) | r0);
     const u128 r = ((u128)r1 << 64) | r0;
     return top ? (i128)r : (i128)(r & (((u128)1 << b) - 1));
 }
@@ -1478,11 +1789,26 @@ __device__ __forceinline__ i128 bal128(i128 x, int b, i128& g) {
     g = (x - v) >> b;
     return v;
 }
+// bal128 for 64 < b < 128 on the high word alone: x = hi 2^64 + lo, half = h 2^64 (h = 2^(s-1), s = b - 64), so the low
+// word stays, v = hv 2^64 + lo with hv = ((hi + h) & (2^s - 1)) - h, and g = (x - v) >> b = (hi - hv) >> s exactly
+// (|x| < 2^126: hi + h does not overflow). Other b: bal128. The same v and g, bit for bit
+__device__ __forceinline__ i128 bal128f(i128 x, int b, i128& g) {
+    if (b <= 64 || b >= 128) return bal128(x, b, g);
+    const uint64_t lo = (uint64_t)x;
+    const int64_t hi = (int64_t)(x >> 64);
+    const int s = b - 64;
+    const int64_t h = (int64_t)1 << (s - 1);
+    const int64_t hv = ((hi + h) & (int64_t)((1ull << s) - 1)) - h;
+    g = (i128)((hi - hv) >> s);
+    return (i128)(((u128)(uint64_t)hv << 64) | lo);
+}
 // k_hcrtE for the wide digits: the same phases, w in 4 words; MT 0: Garner + hgsum4, 1: hcrtf; UM as hw2 (3 = UC after
 // k_hcoli, 4 = the table uf, 2 = UB)
 // CM (COLBENCH only): 1 the loads of the 7 primes and the stores alone, 2 + the unpack and the CRT (no parts, no carry
-// passes: w straight out), 0 the kernel
-template <int NP, int MT, int UM = 3, int CM = 0> __global__ void __launch_bounds__(288) k_hcrtW(const uint2* a, longlong2* out, const HP* hp,
+// passes: w straight out), 3 the unpack and the CRT alone (positions mod 256: the inputs stay in the L2, no stores),
+// 0 the kernel. FB: the parts and the carry passes on the high word for digits of more than 64 bits (hbits4<true>,
+// bal128f; 0 = the general i128 code, COLBENCH compares them)
+template <int NP, int MT, int UM = 3, int CM = 0, int FB = 1> __global__ void __launch_bounds__(288) k_hcrtW(const uint2* a, longlong2* out, const HP* hp,
                                                                          int lgL, uint64_t nd, int H, int npass, H4 P,
                                                                          HF F, HUK uk, uint64_t k, uint64_t kinv, int d,
                                                                          int shn, unsigned pfd, unsigned mq = 0,
@@ -1496,7 +1822,7 @@ template <int NP, int MT, int UM = 3, int CM = 0> __global__ void __launch_bound
     auto mapb = [&](unsigned b) -> size_t {
         return mns ? (size_t)(b / mns) * mq + (size_t)(ms0 + b % mns) * 256 : (size_t)b * 256;
     };
-    const size_t L = (size_t)1 << lgL, M = L >> 1, mb = mapb(blockIdx.x);
+    const size_t L = hsz(lgL), M = L >> 1, mb = mapb(blockIdx.x);   // (lgL: lg | r << 8, the mixed length too)
     if (pfd && threadIdx.x < 16 * NP && blockIdx.x + pfd < gridDim.x)
         l2pf(a + (threadIdx.x >> 4) * M + mapb(blockIdx.x + pfd) + (threadIdx.x & 15) * 16);
     const unsigned tid = threadIdx.x, h1 = (unsigned)H - 1, pn = (unsigned)npass, hs = h1 + pn, ne = 256 + pn;
@@ -1511,7 +1837,7 @@ template <int NP, int MT, int UM = 3, int CM = 0> __global__ void __launch_bound
             return;
         }
         uint32_t t0[NP], t1[NP];
-        hgarner<NP, UM, MT == 0>(a, j, hp, lgL, uk, t0, t1);
+        hgarner<NP, UM, MT == 0>(a, CM == 3 ? (j & 255) : j, hp, lgL, uk, t0, t1);
         if (MT == 0) { hgsum4<NP>(t0, hp, P, x0); hgsum4<NP>(t1, hp, P, x1); }
         else { hcrtf<NP>(t0, hp, F, x0); hcrtf<NP>(t1, hp, F, x1); }
     };
@@ -1524,7 +1850,7 @@ template <int NP, int MT, int UM = 3, int CM = 0> __global__ void __launch_bound
     }
     if (CM != 0) {   // (COLBENCH: w straight out, no parts and no carry passes)
         __syncthreads();
-        if (tid < 256) {
+        if (tid < 256 && (CM != 3 || sw[0][hs + tid][3] == 0x5A5A5A5A5A5A5A5Aull)) {   // (CM 3: no stores in practice)
             out[mb + tid] = make_longlong2((long long)sw[0][hs + tid][0], (long long)sw[0][hs + tid][1]);
             out[M + mb + tid] = make_longlong2((long long)sw[1][hs + tid][0], (long long)sw[1][hs + tid][1]);
         }
@@ -1547,7 +1873,7 @@ template <int NP, int MT, int UM = 3, int CM = 0> __global__ void __launch_bound
             for (int u = 0; u < H && u <= m; ++u) {
                 const unsigned i = e + h1 - u;
                 const uint64_t s = em - sp[hf][i];
-                acc += hbits4(sw[hf][i], (unsigned)(s < 255 ? s : 255), bm, u == H - 1);
+                acc += hbits4<FB != 0>(sw[hf][i], (unsigned)(s < 255 ? s : 255), bm, u == H - 1);
             }
         }
         sv[hf][e] = acc;
@@ -1585,10 +1911,11 @@ template <int NP, int MT, int UM = 3, int CM = 0> __global__ void __launch_bound
             i128 g, gp;
             const unsigned ki = e + h1;
             const int bx = (int)(sp[hf][ki + 1] - sp[hf][ki]);
-            nv[r] = ((size_t)m == L - 1) ? sv[hf][e] : bal128(sv[hf][e], bx, g);
+            nv[r] = ((size_t)m == L - 1) ? sv[hf][e] : FB ? bal128f(sv[hf][e], bx, g) : bal128(sv[hf][e], bx, g);
             if (m >= 1) {
                 const int bp = (int)(sp[hf][ki] - sp[hf][ki - 1]);
-                bal128(sv[hf][e - 1], bp, gp);
+                if (FB) bal128f(sv[hf][e - 1], bp, gp);
+                else bal128(sv[hf][e - 1], bp, gp);
                 nv[r] += gp;
             }
             ok[r] = true;
@@ -1600,10 +1927,12 @@ template <int NP, int MT, int UM = 3, int CM = 0> __global__ void __launch_bound
         }
         __syncthreads();
     }
-    if (tid < 256) {
-        const i128 v0 = sv[0][pn + tid], v1 = sv[1][pn + tid];
-        out[mb + tid] = make_longlong2((long long)(uint64_t)v0, (long long)(v0 >> 64));
-        out[M + mb + tid] = make_longlong2((long long)(uint64_t)v1, (long long)(v1 >> 64));
+    if (tid < 256) {   // (the digits as sign + magnitude, hdig_enc)
+        uint64_t x, y;
+        hdig_enc(sv[0][pn + tid], x, y);
+        out[mb + tid] = make_longlong2((long long)x, (long long)y);
+        hdig_enc(sv[1][pn + tid], x, y);
+        out[M + mb + tid] = make_longlong2((long long)x, (long long)y);
     }
 }
 
@@ -1652,10 +1981,20 @@ int hyb_wnp() {   // LOTR_GPU_WNP=5/6/7: WIDE 7 with exactly that many primes; 0
     }();
     return v;
 }
+// LOTR_GPU_MIX=0: no mixed length (WIDE 7 only at the powers of 2)
+bool hyb_mix() {
+    static const bool v = [] { const char* e = std::getenv("LOTR_GPU_MIX"); return !(e && e[0] == '0'); }();
+    return v;
+}
+// the plans of this thread by the worst case only (no WIDE 6, no statistical mixed length): set by proth_logic.cpp
+// around the rebuild of an engine whose statistical plan failed the GEC twice in a row (gpu_set_strict)
+static thread_local bool g_hyb_strict = false;
 bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
     const int d = 64 - __builtin_clzll(k);
     const uint64_t nd = (uint64_t)n + d;
     if (wide != 0 && wide != 6 && wide != 7) return false;
+    h.r7 = 0;
+    h.stat = false;
     double best = 1e300;
     for (int lg = 13; lg <= 24; ++lg) {
         const uint64_t L = (uint64_t)1 << lg;
@@ -1711,6 +2050,41 @@ bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
             }
         }
     }
+    // WIDE 7 at the mixed length 7 * 2^19 digits (7 * 2^18 complex: 512 rows x k_hblock7 of 3584; plan 13, 100M:
+    // 91-bit digits x 7 primes = 12.5% less than 2^22 x 80 bit x 7), the primes c*7*2^19 - 1, the same worst-case rule;
+    // when only the statistical bound of WIDE 6 fits (max |w| ~ 2^(d+2+2(B-1)+log2(L)/2+3), 4 bits of margin below P/2;
+    // 100M: k = 681 is 0.4 bit short of the worst case, ~2.6 bits inside this bound) the plan is marked stat: the GEC
+    // guards it, and two failed checks in a row go on with the worst-case plan (g_hyb_strict)
+    if (wide == 7 && hyb_mix()) {
+        const int lg = 19;
+        const uint64_t L = (uint64_t)7 << lg;
+        const int Bm = (int)(nd / L), B = (int)((nd + L - 1) / L);
+        if (!(Bm < 8 || B > 96 || d > Bm || d + B > 120 || d > 47)) {
+            std::vector<uint32_t> ps;
+            for (uint32_t p : HYB_PRIMES7)
+                if ((p + 1ull) % L == 0 && k % p != 0 && pw(k % p, (p - 1) / 2, p) == 1) ps.push_back(p);
+            const int wf = hyb_wnp(), lo = wf ? wf : 5, hi = wf ? wf : 7;
+            for (int np = lo; np <= hi && np <= (int)ps.size(); ++np) {
+                double sum = 0;
+                for (int i = 0; i < np; ++i) sum += std::log2((double)ps[i]);
+                const int H = std::max(2, (int)std::ceil((sum - B) / Bm) + 1);
+                if (H > 8) continue;
+                const double D = std::ldexp(1.0, B - 1) + 1, Dt = (3.0 * H + 2) * std::ldexp(1.0, B) + std::ldexp(1.0, B + 1);
+                if (Dt >= std::ldexp(1.0, 112)) continue;
+                const double wb = (d + 2) + std::log2((double)(L - 2) * D * D + 2 * D * Dt + Dt * Dt);
+                const bool wc = wb + 1 < sum - 0.01;
+                const bool st = !g_hyb_strict && (d + 2) + 2.0 * (B - 1) + 0.5 * std::log2((double)L) + 3 + 4 < sum - 1;
+                const double cost = (double)np * L;
+                if ((wc || st) && cost < best) {
+                    best = cost;
+                    h.lgL = lg; h.lgM = lg - 1; h.r7 = 7; h.stat = !wc; h.np = np; h.B = B; h.Bm = Bm; h.H = H; h.d = d; h.nd = nd;
+                    h.L = L; h.M = L >> 1; h.Dt = Dt; h.wide = wide;
+                    for (int i = 0; i < np; ++i) h.hp.p[i] = ps[i];
+                    break;
+                }
+            }
+        }
+    }
     if (best >= 1e300) return false;
     const double Bs = std::ldexp(1.0, h.Bm), half = Bs / 2;   // passes until the carry is at most 1
     double bound = (3.0 * h.H + 2) * std::ldexp(1.0, h.B);
@@ -1721,7 +2095,7 @@ bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
         ++h.npass;
         if (g <= 1) break;
     }
-    h.shn = (int)((uint64_t)n - hpos(h.L - 1, h.nd, h.lgL));
+    h.shn = (int)((uint64_t)n - hpos(h.L - 1, h.nd, h.xL()));
     h.kinv = ~(uint64_t)0 / k;
     return h.npass <= 16 && h.shn >= 0;
 }
@@ -1731,7 +2105,7 @@ bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
 // is a plan)
 bool hyb_plan_auto(unsigned n, uint64_t k, HybEngine& h) {
     if (!hyb_plan_w(n, k, h, 0)) return false;
-    if (h.lgM >= 18) {
+    if (h.lgM >= 18 && !g_hyb_strict) {
         HybEngine w;
         if (hyb_plan_w(n, k, w, 6) && (size_t)w.np * w.M < (size_t)h.np * h.M) h = w;
     }
@@ -1750,7 +2124,7 @@ bool hyb_w7_cand(unsigned n, uint64_t k, const HybEngine& h, HybEngine& w, HybSh
     const char* wb = std::getenv("LOTR_GPU_WIDEBENCH");
     if ((wb && *wb == '0') || h.wide == 7 || h.nd < 3321925) return false;   // 3321925 bits ~ 1 000 000 digits
     if (!hyb_plan_w(n, k, w, 7) || (size_t)w.np * w.M >= (size_t)h.np * h.M) return false;
-    key = HybShape{ h.lgM, h.np, h.wide, w.lgM * 16 + w.np };
+    key = HybShape{ h.lgM, h.np, h.wide, (w.lgM + 64 * w.r7) * 16 + w.np };
     return true;
 }
 int hyb_w7_get(const HybShape& key) {   // -1: not benched yet
@@ -1768,7 +2142,7 @@ bool cls_w7_cand(unsigned n, uint64_t k, int lgL, int np, HybEngine& w, HybShape
     const char* hy = std::getenv("LOTR_GPU_HYB");
     if ((wb && *wb == '0') || (hy && *hy == '0') || std::getenv("LOTR_GPU_WIDE")) return false;
     if (!hyb_plan_w(n, k, w, 7) || w.lgM < 14 || (size_t)w.np * w.M * 8 >= ((size_t)np << lgL) * 4) return false;
-    key = HybShape{ lgL, np, -1, w.lgM * 16 + w.np };
+    key = HybShape{ lgL, np, -1, (w.lgM + 64 * w.r7) * 16 + w.np };
     return true;
 }
 
@@ -1794,7 +2168,8 @@ void hyb_free(GpuEngine* g) {
     HybEngine* h = g->hy;
     for (void* p : { (void*)h->dhp, (void*)h->a, (void*)h->b2, (void*)h->tw, (void*)h->itw, (void*)h->pkh, (void*)h->pkl,
                      (void*)h->tl, (void*)h->th, (void*)h->thm, (void*)h->ub, (void*)h->uq, (void*)h->ht16, (void*)h->iht16, (void*)h->ucb,
-                     (void*)h->ucq, (void*)h->pwa, (void*)h->pwb, (void*)h->uf, (void*)h->ht11, (void*)h->iht11 })
+                     (void*)h->ucq, (void*)h->pwa, (void*)h->pwb, (void*)h->uf, (void*)h->ht11, (void*)h->iht11,
+                     (void*)h->ht7, (void*)h->iht7 })
         if (p) cudaFree(p);
     if (h->st2) cudaStreamSynchronize(h->st2);
     if (h->evf) cudaEventDestroy(h->evf);
@@ -1842,7 +2217,7 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
             for (int j = 0; j < i; ++j) h.hp.inv[i][j] = (uint32_t)(pw(h.hp.p[j] % p, p - 2, p) * R % p);
             if (np <= 4) h.P *= p;
         }
-        {   // hcrtf: c_i x R, 1 / p_i, P / p_i and P in words of 32 bits; P4 (the wide digits) in words of 64
+        {   // hcrtf: c_i x R, round(2^60 / p_i), P / p_i and P in words of 32 bits; P4 (the wide digits) in words of 64
             auto mulw = [](uint32_t* x, uint32_t m) {
                 uint64_t c = 0;
                 for (int l = 0; l < 8; ++l) { c += (uint64_t)x[l] * m; x[l] = (uint32_t)c; c >>= 32; }
@@ -1856,7 +2231,7 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
                 for (int j = 0; j < np; ++j)
                     if (j != i) { mulw(h.hf.Q[i], h.hp.p[j]); qm = qm * h.hp.p[j] % p; }
                 h.hf.ci[i] = (uint32_t)(pw(qm, p - 2, p) * R % p);
-                h.hf.ip[i] = 1.0 / (double)p;
+                h.hf.fi[i] = ((1ull << 60) + p / 2) / p;
             }
             for (int l = 0; l < 4; ++l) h.P4.w[l] = ((uint64_t)h.hf.P[2 * l + 1] << 32) | h.hf.P[2 * l];
         }
@@ -1864,10 +2239,12 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
         std::vector<uint2> tw(np * M), itw(np * M), pkh(np * MH), pkl(np * 2048);
         std::vector<uint32_t> tl(np * 2048), th(np * LH), thm(np * LH);
         std::vector<uint2> ub(np * (M >> 8)), uq(np * 256), ht16(np * 4096), iht16(np * 4096);
+        std::vector<uint2> ht7(h.r7 ? np * 512 : 0), iht7(h.r7 ? np * 512 : 0);
         std::vector<uint2> ht11(h.wide ? np * 2048 : 0), iht11(h.wide ? np * 2048 : 0);
         {   // 512 rows + k_hblock16 for the wide digits at 2^21 (LOTR_GPU_COL9=0: 1024 rows + k_hblock11)
             const char* e9 = std::getenv("LOTR_GPU_COL9");
             h.lgR = (h.wide && h.lgM - 12 == HC9_LGR && !(e9 && e9[0] == '0')) ? HC9_LGR : HC_LGR;
+            if (h.r7) h.lgR = HC9_LGR;   // (the mixed length: always 512 rows + k_hblock7)
         }
         const size_t cq = M >> h.lgR;   // (UC: the columns of the column pass)
         std::vector<uint2> ucb(np * (M / cq)), ucq(np * cq);
@@ -1887,13 +2264,20 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
                 if (!(t.x == 1 && t.y == 0)) break;
             }
             C2 theta = c2pow(g2, (uint64_t)1 << (e - h.lgL), p);
+            if (h.r7) {   // order 2L = 7 * 2^(lgL+1): times an element of order 7 (7 | p + 1)
+                if ((p + 1) % 7 != 0) throw std::runtime_error("hybrid: mixed length needs 7 | p + 1");
+                for (uint64_t z = 1;; ++z) {
+                    const C2 g7 = c2pow(C2{ 1, z }, (p * p - 1) / 7, p);
+                    if (!(g7.x == 1 && g7.y == 0)) { theta = c2mul(theta, g7, p); break; }
+                }
+            }
             C2 tm = c2pow(theta, M, p);
             if (!(tm.x == 0 && tm.y == 1)) theta = c2pow(theta, 2 * L - 1, p);
             tm = c2pow(theta, M, p);
             if (!(tm.x == 0 && tm.y == 1)) throw std::runtime_error("hybrid: no theta with theta^M = i");
             const C2 om = c2pow(theta, 4, p), iom = c2pow(om, M - 1, p);
             tw[c * M] = itw[c * M] = make_uint2((uint32_t)R, 0);
-            for (size_t hh = 1; hh < M; hh <<= 1) {
+            auto fill = [&](size_t hh) {   // tw[hh + j] = w_2hh^j
                 const C2 bb = c2pow(om, M / (2 * hh), p), ib = c2pow(iom, M / (2 * hh), p);
                 C2 u{ 1, 0 }, v{ 1, 0 };
                 for (size_t j = 0; j < hh; ++j) {
@@ -1901,6 +2285,44 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
                     itw[c * M + hh + j] = c2R(v);
                     u = c2mul(u, bb, p);
                     v = c2mul(v, ib, p);
+                }
+            };
+            if (!h.r7)
+                for (size_t hh = 1; hh < M; hh <<= 1) fill(hh);
+            else {   // k_hblock7: hh = 1 .. 256, the column levels hh = 3584 .. M/2, W^(j m) at 512 m + j; w7 = W^512
+                for (size_t hh = 1; hh < 512; hh <<= 1) fill(hh);
+                for (size_t hh = M >> HC9_LGR; hh < M; hh <<= 1) fill(hh);
+                const C2 W = c2pow(om, M / 3584, p), iW = c2pow(iom, M / 3584, p);
+                for (size_t m = 1; m < 7; ++m) {
+                    const C2 Wm = c2pow(W, m, p), iWm = c2pow(iW, m, p);
+                    C2 u{ 1, 0 }, v{ 1, 0 };
+                    for (size_t j = 0; j < 512; ++j) {
+                        tw[c * M + 512 * m + j] = c2R(u);
+                        itw[c * M + 512 * m + j] = c2R(v);
+                        u = c2mul(u, Wm, p);
+                        v = c2mul(v, iWm, p);
+                    }
+                }
+                const C2 w7 = c2pow(W, 512, p), w76 = c2pow(w7, 6, p);
+                if ((w7.x == 1 && w7.y == 0) || !(c2pow(w7, 7, p).x == 1 && c2pow(w7, 7, p).y == 0) ||
+                    !(w76.x == w7.x && w76.y == (p - w7.y) % p))
+                    throw std::runtime_error("hybrid: no root of order 7 with w^-1 = conj(w)");
+                for (int m = 1; m <= 3; ++m) {
+                    const C2 z = c2pow(w7, (uint64_t)m, p);
+                    h.hp.c7[c][m - 1] = toR(z.x);
+                    h.hp.s7[c][m - 1] = toR(z.y);
+                }
+                const C2 a512 = c2pow(om, M / 512, p), ia512 = c2pow(iom, M / 512, p);   // ht7 / iht7 (HybEngine)
+                const C2 a64 = c2pow(om, M / 64, p), ia64 = c2pow(iom, M / 64, p);
+                for (uint64_t m = 1; m <= 7; ++m) {
+                    for (uint64_t u = 0; u < 64; ++u) {
+                        ht7[c * 512 + (m - 1) * 64 + u] = c2R(c2pow(a512, u * m, p));
+                        iht7[c * 512 + (m - 1) * 64 + u] = c2R(c2pow(ia512, u * m, p));
+                    }
+                    for (uint64_t j = 0; j < 8; ++j) {
+                        ht7[c * 512 + 448 + (m - 1) * 8 + j] = c2R(c2pow(a64, j * m, p));
+                        iht7[c * 512 + 448 + (m - 1) * 8 + j] = c2R(c2pow(ia64, j * m, p));
+                    }
                 }
             }
             for (unsigned i = 1; i < 16; ++i) {   // k_hblock16: w_16q^(rev4(i) j) of the stages q = 256 and 16
@@ -1937,11 +2359,11 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
             u = C2{ 1, 0 };
             for (size_t x = 0; x < MH; ++x) { pkh[c * MH + x] = c2R(u); u = c2mul(u, ts11, p); }
             const uint64_t itau = pw(tau, p - 2, p), sigM = pw(sig, M, p), isigM = pw(sigM, p - 2, p);
-            h.hp.cw[c] = toR(pw(itau, ((M >> 4) * (h.nd & (L - 1))) & (L - 1), p));   // (as D in k_hcolf<true>)
-            h.hp.ck[c] = toR(hmulm(sigM, pw(itau, (M * (h.nd & (L - 1))) & (L - 1), p), p));   // (as D1 there)
-            h.hp.cu[c] = toR(hmulm(isigM, pw(tau, (M * (h.nd & (L - 1))) & (L - 1), p), p));
+            h.hp.cw[c] = toR(pw(itau, ((M >> 4) * (h.nd % L)) % L, p));   // (as D in k_hcolf<true>)
+            h.hp.ck[c] = toR(hmulm(sigM, pw(itau, (M * (h.nd % L)) % L, p), p));   // (as D1 there)
+            h.hp.cu[c] = toR(hmulm(isigM, pw(tau, (M * (h.nd % L)) % L, p), p));
             if (pkt) {   // pwa / pwb (HybEngine): tau^s from plain halves as th x tl, (theta*sigma)^j step by step
-                const uint64_t R2 = R * R % p, ndm = h.nd & (L - 1), t11 = pw(tau, 2048, p);
+                const uint64_t R2 = R * R % p, ndm = h.nd % L, t11 = pw(tau, 2048, p);
                 std::vector<uint64_t> tlo(2048), thi(LH);
                 uint64_t x = 1;
                 for (size_t y = 0; y < 2048; ++y) { tlo[y] = x; x = hmulm(x, tau, p); }
@@ -1949,7 +2371,7 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
                 for (size_t y = 0; y < LH; ++y) { thi[y] = x; x = hmulm(x, t11, p); }
                 C2 u{ 1, 0 };
                 for (size_t j = 0; j < M; ++j) {
-                    const size_t s0 = (L - ((j * ndm) & (L - 1))) & (L - 1), s1 = (L - (((j + M) * ndm) & (L - 1))) & (L - 1);
+                    const size_t s0 = (L - ((j * ndm) % L)) % L, s1 = (L - (((j + M) * ndm) % L)) % L;
                     const uint64_t w0 = hmulm(hmulm(thi[s0 >> 11], tlo[s0 & 2047], p), R2, p);
                     const uint64_t w1 = hmulm(hmulm(hmulm(thi[s1 >> 11], tlo[s1 & 2047], p), sigM, p), R2, p);
                     pwa[c * M + j] = make_uint2((uint32_t)hmulm(u.x, w0, p), (uint32_t)hmulm(u.y, w0, p));
@@ -1970,17 +2392,17 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
                 a1 = hmulm(a1, t11, p);
             }
             // hw2 UB: ub[b] = (theta*sigma)^-256b F tau^-s0(256b), uq[t] = (theta*sigma)^-t tau^(r_t), r_t = t (n+d) mod L
-            const uint64_t ndm = h.nd & (L - 1);
+            const uint64_t ndm = h.nd % L;
             const C2 its8 = c2pow(its, 256, p);
             v = C2{ 1, 0 };
             for (size_t b = 0; b < (M >> 8); ++b) {
-                const uint64_t s = hmulm(F, pw(itau, (L - ((256 * b * ndm) & (L - 1))) & (L - 1), p), p);
+                const uint64_t s = hmulm(F, pw(itau, (L - ((256 * b * ndm) % L)) % L, p), p);
                 ub[c * (M >> 8) + b] = c2R(C2{ hmulm(v.x, s, p), hmulm(v.y, s, p) });
                 v = c2mul(v, its8, p);
             }
             v = C2{ 1, 0 };
             for (size_t t = 0; t < 256; ++t) {
-                const uint64_t s = pw(tau, (t * ndm) & (L - 1), p);
+                const uint64_t s = pw(tau, (t * ndm) % L, p);
                 uq[c * 256 + t] = c2R(C2{ hmulm(v.x, s, p), hmulm(v.y, s, p) });
                 v = c2mul(v, its, p);
             }
@@ -1988,24 +2410,24 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
             const C2 itsq = c2pow(its, cq, p);
             v = C2{ 1, 0 };
             for (size_t r = 0; r < (M / cq); ++r) {
-                const uint64_t s = hmulm(F, pw(itau, (L - ((cq * r * ndm) & (L - 1))) & (L - 1), p), p);
+                const uint64_t s = hmulm(F, pw(itau, (L - ((cq * r * ndm) % L)) % L, p), p);
                 ucb[c * (M / cq) + r] = c2R(C2{ hmulm(v.x, s, p), hmulm(v.y, s, p) });
                 v = c2mul(v, itsq, p);
             }
             v = C2{ 1, 0 };
             for (size_t t = 0; t < cq; ++t) {
-                const uint64_t s = pw(tau, (t * ndm) & (L - 1), p);
+                const uint64_t s = pw(tau, (t * ndm) % L, p);
                 ucq[c * cq + t] = c2R(C2{ hmulm(v.x, s, p), hmulm(v.y, s, p) });
                 v = c2mul(v, its, p);
             }
             if (upt) {   // uf (HybEngine) from the UB values: tw = ub uq / R, re = Re(a tw / R) h0, im = Im(a tw / R) cu / R h1
-                const uint64_t iR = pw(R, p - 2, p), i2 = (p + 1) / 2, cuR = hmulm(h.hp.cu[c], iR, p), sv = (M * ndm) & (L - 1);
+                const uint64_t iR = pw(R, p - 2, p), i2 = (p + 1) / 2, cuR = hmulm(h.hp.cu[c], iR, p), sv = (M * ndm) % L;
                 for (size_t j = 0; j < M; ++j) {
                     const uint2 b = ub[c * (M >> 8) + (j >> 8)], q = uq[c * 256 + (j & 255)];
                     const uint64_t tx = hmulm((hmulm(b.x, q.x, p) + p - hmulm(b.y, q.y, p)) % p, iR, p);
                     const uint64_t ty = hmulm((hmulm(b.x, q.y, p) + hmulm(b.y, q.x, p)) % p, iR, p);
-                    const uint64_t sb = (L - (((j & ~(size_t)255) * ndm) & (L - 1))) & (L - 1), rt = ((j & 255) * ndm) & (L - 1);
-                    const uint64_t s0 = (L - ((j * ndm) & (L - 1))) & (L - 1);
+                    const uint64_t sb = (L - (((j & ~(size_t)255) * ndm) % L)) % L, rt = ((j & 255) * ndm) % L;
+                    const uint64_t s0 = (L - ((j * ndm) % L)) % L;
                     const uint64_t h0 = sb < rt ? i2 : 1, h1 = hmulm(h0, s0 < sv ? i2 : 1, p), c1 = hmulm(cuR, h1, p);
                     uf[c * M + j] = make_uint4((uint32_t)hmulm(tx, h0, p), (uint32_t)hmulm((p - ty) % p, h0, p),
                                                (uint32_t)hmulm(ty, c1, p), (uint32_t)hmulm(tx, c1, p));
@@ -2025,6 +2447,7 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
         hup(h.pkh, pkh, g->st); hup(h.pkl, pkl, g->st);
         hup(h.tl, tl, g->st); hup(h.th, th, g->st); hup(h.thm, thm, g->st);
         hup(h.ub, ub, g->st); hup(h.uq, uq, g->st); hup(h.ht16, ht16, g->st); hup(h.iht16, iht16, g->st);
+        if (h.r7) { hup(h.ht7, ht7, g->st); hup(h.iht7, iht7, g->st); }
         if (h.wide) { hup(h.ht11, ht11, g->st); hup(h.iht11, iht11, g->st); }
         hup(h.ucb, ucb, g->st); hup(h.ucq, ucq, g->st);
         if (pkt) { hup(h.pwa, pwa, g->st); hup(h.pwb, pwb, g->st); }
@@ -2063,7 +2486,7 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
             // with CUDA Graphs timed at the end of the creation (hyb_l2ord_pick: 2 wins on a card with a small L2 and few SMs,
             // 0 on a large one, where the tails of 7 small launches leave many SMs idle); without the graphs the cross-stream
             // waits go through the host: 0
-            h.l2ord = e ? std::max(0, std::min(h.lgR == HC9_LGR ? 3 : 2, std::atoi(e))) : g->graphs && !g->prof ? -1 : 0;
+            h.l2ord = e ? std::max(0, std::min(h.lgR == HC9_LGR && !h.r7 ? 3 : 2, std::atoi(e))) : g->graphs && !g->prof ? -1 : 0;
             CK(cudaStreamCreateWithFlags(&h.st2, cudaStreamNonBlocking));   // (hyb_blkinv_l2o, also COLBENCH)
             CK(cudaEventCreateWithFlags(&h.evf, cudaEventDisableTiming));
             for (int c = 0; c < 8; ++c) {
@@ -2102,11 +2525,11 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
         throw;
     }
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "HYBRID NTT 2^%d complex (2^%d digits) x %d primes, %d-bit digits, %d carry passes%s%s, %s block%s%s%s%s",
-                  h.lgM, h.lgL, h.np, h.B, h.npass, h.col ? (h.lgR == HC9_LGR ? ", column pass 512 rows" : ", column pass") : "",
+    std::snprintf(buf, sizeof(buf), "HYBRID NTT %s2^%d complex (%s2^%d digits) x %d primes, %d-bit digits, %d carry passes%s%s, %s block%s%s%s%s",
+                  h.r7 ? "7*" : "", h.lgM, h.r7 ? "7*" : "", h.lgL, h.np, h.B, h.npass, h.col ? (h.lgR == HC9_LGR ? ", column pass 512 rows" : ", column pass") : "",
                   h.l2ord == 3 ? " (coli -> CRT through the L2 in chunks)" : h.l2ord == 2 ? " (L2 order by prime, 2 streams)"
                   : h.l2ord ? " (L2 order by prime)" : "",
-                  h.lgR == HC9_LGR ? (h.wide == 7 ? "WIDE (worst case), radix-16" : "WIDE (statistical), radix-16")
+                  h.lgR == HC9_LGR ? (h.wide == 7 && !h.stat ? "WIDE (worst case), radix-16" : "WIDE (statistical), radix-16")
                   : h.wide == 7 ? "WIDE (worst case), radix-16/8" : h.wide == 6 ? "WIDE (statistical), radix-16/8" : "radix-16",
                   h.pwa ? ", pack table" : "", h.uf && !h.col ? ", unpack table" : "",
                   h.l2on ? ", L2 persisting" : h.crtf ? ", fractional CRT" : "",
@@ -2158,13 +2581,16 @@ GpuEngine* hyb_w7_duel(GpuEngine* ga, const std::string& info_a, const std::stri
     const bool use7 = same && tb < ta * 0.99;
     char buf[320];
     if (gb && why.empty())
-        std::snprintf(buf, sizeof(buf), "%s %.4f ms/iter vs WIDE 7 2^%d x %d %.4f ms/iter (%+.1f%%), values equal",
-                      la.c_str(), ta * 1e3, w7.lgM, w7.np, tb * 1e3, (tb / ta - 1) * 100);
+        std::snprintf(buf, sizeof(buf), "%s %.4f ms/iter vs WIDE 7 %s2^%d x %d%s %.4f ms/iter (%+.1f%%), values equal",
+                      la.c_str(), ta * 1e3, w7.r7 ? "7*" : "", w7.lgM, w7.np, w7.stat ? " (statistical)" : "", tb * 1e3,
+                      (tb / ta - 1) * 100);
     else
-        std::snprintf(buf, sizeof(buf), "WIDE 7 2^%d x %d not usable (%s)", w7.lgM, w7.np, why.c_str());
-    std::printf("[GPU] WIDE 7 bench: %s -> %s (%.1f s)\n", buf, use7 ? "WIDE 7" : "automatic plan",
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
-    std::fflush(stdout);
+        std::snprintf(buf, sizeof(buf), "WIDE 7 %s2^%d x %d not usable (%s)", w7.r7 ? "7*" : "", w7.lgM, w7.np, why.c_str());
+    if (!g_quiet_bench) {
+        std::printf("[GPU] WIDE 7 bench: %s -> %s (%.1f s)\n", buf, use7 ? "WIDE 7" : "automatic plan",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
+        std::fflush(stdout);
+    }
     {
         std::lock_guard<std::mutex> lk(g_w7_mtx);
         g_w7_kept[key] = use7 ? 1 : 0;
@@ -2226,16 +2652,16 @@ int hyb_passes(int rem, int* s) {
 // k_hcoli or k_hcoli9 (512 rows): np primes from c0 in stream st
 void hcoli_l(GpuEngine* g, uint2* a, int np, unsigned c0, cudaStream_t st) {
     HybEngine& h = *g->hy;
-    if (h.lgR == HC9_LGR) k_hcoli9<1><<<h.cgi, HC9_T, HC9_SHM, st>>>(a, h.itw, h.lgM, np, h.dhp, h.ucq, c0);
+    if (h.lgR == HC9_LGR) k_hcoli9<1><<<h.cgi, HC9_T, HC9_SHM, st>>>(a, h.itw, h.xM(), np, h.dhp, h.ucq, c0);
     else k_hcoli<<<h.nsm, HC_T, HC_SHM, st>>>(a, h.itw, h.lgM, np, h.dhp, h.ucq, c0);
 }
 template <bool WIDE> void hyb_fwd_t(GpuEngine* g, const int64_t* d, uint2* a) {
     HybEngine& h = *g->hy;
     const int np = h.np, lgM = h.lgM;
     const size_t M = h.M;
-    const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd & (h.L - 1), h.pwa, h.pwb };
+    const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd % h.L, h.pwa, h.pwb };
     if (h.col) {
-        if (h.lgR == HC9_LGR) k_hcolf9<WIDE><<<h.cgf, HC9_T, HC9_SHM, g->st>>>(a, h.tw, lgM, np, h.dhp, d, pk);
+        if (h.lgR == HC9_LGR) k_hcolf9<WIDE><<<h.cgf, HC9_T, HC9_SHM, g->st>>>(a, h.tw, h.xM(), np, h.dhp, d, pk);
         else k_hcolf<WIDE><<<h.nsm, HC_T, HC_SHM, g->st>>>(a, h.tw, lgM, np, h.dhp, d, pk);
         hmark(g, 1);
         return;
@@ -2306,9 +2732,25 @@ template <typename K> unsigned hpfd(const HybEngine& h, K kern, int threads) {
     return (unsigned)(h.nsm * (nb > 0 ? nb : 1));
 }
 // k_hblock16 MB 3 with the twiddle tables; the wide digits: k_hblock11 (two transforms of 2048 a block);
-// c >= 0: only the prime c (LOTR_GPU_L2ORD)
-template <int MODE> void hyb_block(GpuEngine* g, uint2* a, int c = -1) {
+// c >= 0: only the prime c (LOTR_GPU_L2ORD); t1, t2: the stored transforms of MODE 3 / 4 (P-1)
+template <int MODE> void hyb_block(GpuEngine* g, uint2* a, int c = -1, const uint2* t1 = nullptr, const uint2* t2 = nullptr) {
     HybEngine& h = *g->hy;
+    if (h.r7) {   // the mixed length: k_hblock7, 3584 values a block
+        // LOTR_GPU_B7=512: 512 threads, 2 blocks per SM (the first version); default 256 threads, 3 blocks per SM
+        static const int nt = [] { const char* e = std::getenv("LOTR_GPU_B7"); return e && std::atoi(e) == 512 ? 512 : 256; }();
+        static const bool c7 = [] {
+            CK(cudaFuncSetAttribute(k_hblock7<MODE, 256>, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
+            CK(cudaFuncSetAttribute(k_hblock7<MODE, 512>, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
+            return true;
+        }();
+        (void)c7;
+        static const unsigned pf7 = nt == 512 ? hpfd(h, k_hblock7<MODE, 512>, 512) : hpfd(h, k_hblock7<MODE, 256>, 256);
+        const unsigned nb7 = (unsigned)(h.M / 3584);
+        const unsigned g7 = c < 0 ? nb7 * (unsigned)h.np : nb7, b7 = c < 0 ? 0u : nb7 * (unsigned)c;
+        if (nt == 512) k_hblock7<MODE, 512><<<g7, 512, 0, g->st>>>(a, h.tw, h.itw, h.xM(), h.dhp, pf7, b7, t1, t2, h.ht7, h.iht7);
+        else k_hblock7<MODE, 256><<<g7, 256, 0, g->st>>>(a, h.tw, h.itw, h.xM(), h.dhp, pf7, b7, t1, t2, h.ht7, h.iht7);
+        return;
+    }
     const unsigned nbp = (unsigned)(h.M >> 12);   // the blocks of one prime (both kernels: 4096 values a block)
     const unsigned gb = c < 0 ? nbp * (unsigned)h.np : nbp, b0 = c < 0 ? 0u : nbp * (unsigned)c;
     if (h.wide && h.lgR != HC9_LGR) {   // (512 rows: k_hblock16 below)
@@ -2318,7 +2760,7 @@ template <int MODE> void hyb_block(GpuEngine* g, uint2* a, int c = -1) {
         }();
         (void)c11;
         static const unsigned pf11 = hpfd(h, k_hblock11<MODE>, 256);
-        k_hblock11<MODE><<<gb, 256, 0, g->st>>>(a, h.tw, h.itw, h.lgM, h.dhp, pf11, h.ht11, h.iht11, b0);
+        k_hblock11<MODE><<<gb, 256, 0, g->st>>>(a, h.tw, h.itw, h.lgM, h.dhp, pf11, h.ht11, h.iht11, b0, t1, t2);
         return;
     }
     static const bool c16 = [] {   // 3 x 32 KB per SM: the largest shared carveout (before the occupancy of hpfd)
@@ -2327,16 +2769,16 @@ template <int MODE> void hyb_block(GpuEngine* g, uint2* a, int c = -1) {
     }();
     (void)c16;
     static const unsigned pf = hpfd(h, k_hblock16<MODE>, 256);
-    k_hblock16<MODE><<<gb, 256, 0, g->st>>>(a, h.tw, h.itw, h.lgM, h.dhp, pf, h.ht16, h.iht16, b0);
+    k_hblock16<MODE><<<gb, 256, 0, g->st>>>(a, h.tw, h.itw, h.lgM, h.dhp, pf, h.ht16, h.iht16, b0, t1, t2);
 }
 // LOTR_GPU_L2ORD=1 (the column pass): block + coli one prime after the other instead of block (all primes) then coli
 // (all): one prime is 16 MB at 2^21 (the wide digits, 100M), inside a 32 MB L2, so coli reads what the block just wrote
 // from the L2 (cache blocking). The same arithmetic bit for bit, only the order of the launches; the profile counts coli
-// in "block"
-void hyb_blkinv_l2(GpuEngine* g, uint2* a) {
+// in "block". MODE 3 / 4 with t1, t2: the P-1 products (hyb_mul_fused) in the same order
+template <int MODE = 0> void hyb_blkinv_l2(GpuEngine* g, uint2* a, const uint2* t1 = nullptr, const uint2* t2 = nullptr) {
     HybEngine& h = *g->hy;
     for (int c = 0; c < h.np; ++c) {
-        hyb_block<0>(g, a, c);
+        hyb_block<MODE>(g, a, c, t1, t2);
         hcoli_l(g, a, 1, (unsigned)c, g->st);
     }
 }
@@ -2344,13 +2786,13 @@ void hyb_blkinv_l2(GpuEngine* g, uint2* a) {
 // each launch): the blocks in g->st, the colis in h.st2, coli(c) after block(c), block(c) after coli(c - 2) - so
 // block(c + 1) fills the tail of coli(c) on the free SMs and at most 2 primes (32 MB) are in flight. Events: a fork
 // from and a join to g->st (also inside a graph capture). More primes in flight measured the same.
-void hyb_blkinv_l2o(GpuEngine* g, uint2* a) {
+template <int MODE = 0> void hyb_blkinv_l2o(GpuEngine* g, uint2* a, const uint2* t1 = nullptr, const uint2* t2 = nullptr) {
     HybEngine& h = *g->hy;
     CK(cudaEventRecord(h.evf, g->st));
     CK(cudaStreamWaitEvent(h.st2, h.evf, 0));
     for (int c = 0; c < h.np; ++c) {
         if (c >= 2) CK(cudaStreamWaitEvent(g->st, h.evc[c - 2], 0));
-        hyb_block<0>(g, a, c);
+        hyb_block<MODE>(g, a, c, t1, t2);
         CK(cudaEventRecord(h.evb[c], g->st));
         CK(cudaStreamWaitEvent(h.st2, h.evb[c], 0));
         hcoli_l(g, a, 1, (unsigned)c, h.st2);
@@ -2360,7 +2802,7 @@ void hyb_blkinv_l2o(GpuEngine* g, uint2* a) {
 }
 template <int NP, int DG, int MT> void hcrtE_l(GpuEngine* g, int64_t* out) {   // blocks of 256 complex positions = 512 digits
     HybEngine& h = *g->hy;
-    const HUK uk{ h.nd & (h.L - 1), h.ub, h.uq, h.ucb, h.lgM - h.lgR, h.uf };
+    const HUK uk{ h.nd % h.L, h.ub, h.uq, h.ucb, h.xq(), h.uf };
     const uint64_t plo = (uint64_t)h.P, phi = (uint64_t)(h.P >> 64), k = (uint64_t)g->k;
     const unsigned gm = (unsigned)(h.M >> 8);
     static const unsigned pf = hpfd(h, k_hcrtE<NP, DG, MT>, 288);
@@ -2369,16 +2811,17 @@ template <int NP, int DG, int MT> void hcrtE_l(GpuEngine* g, int64_t* out) {   /
 }
 template <int NP, int UM> void hcrtW_l(GpuEngine* g, int64_t* out) {   // the wide digits (the CRT of hcrtf)
     HybEngine& h = *g->hy;
-    const HUK uk{ h.nd & (h.L - 1), h.ub, h.uq, h.ucb, h.lgM - h.lgR, h.uf };
+    HUK uk{ h.nd % h.L, h.ub, h.uq, h.ucb, h.xq(), h.uf };
+    uk.d1 = (h.M * (h.nd % h.L)) % h.L;
     static const unsigned pf = hpfd(h, k_hcrtW<NP, 1, UM>, 288);
-    k_hcrtW<NP, 1, UM><<<(unsigned)(h.M >> 8), 288, 0, g->st>>>(h.a, reinterpret_cast<longlong2*>(out), h.dhp, h.lgL, h.nd,
+    k_hcrtW<NP, 1, UM><<<(unsigned)(h.M >> 8), 288, 0, g->st>>>(h.a, reinterpret_cast<longlong2*>(out), h.dhp, h.xL(), h.nd,
                                                                 h.H, h.npass, h.P4, h.hf, uk, (uint64_t)g->k, h.kinv, h.d,
                                                                 h.shn, pf);
 }
 // k_hcrtW (UC, the column pass) on the segments ms0 .. ms0 + mns - 1 of every row (q positions), in st
 template <int NP> void hcrtW_seg(GpuEngine* g, int64_t* out, cudaStream_t st, unsigned ms0, unsigned mns) {
     HybEngine& h = *g->hy;
-    const HUK uk{ h.nd & (h.L - 1), h.ub, h.uq, h.ucb, h.lgM - h.lgR, h.uf };
+    const HUK uk{ h.nd % h.L, h.ub, h.uq, h.ucb, h.xq(), h.uf };
     static const unsigned pf = hpfd(h, k_hcrtW<NP, 1, 3>, 288);
     const unsigned rows = 1u << h.lgR, q = (unsigned)(h.M >> h.lgR);
     k_hcrtW<NP, 1, 3><<<rows * mns, 288, 0, st>>>(h.a, reinterpret_cast<longlong2*>(out), h.dhp, h.lgL, h.nd, h.H, h.npass, h.P4,
@@ -2416,7 +2859,8 @@ void hyb_colicrt(GpuEngine* g, int64_t* out) {
 template <typename F> double hbench_us(GpuEngine* g, F launch);   // (below, with COLBENCH)
 template <int NP> void hcrtw_parts(GpuEngine* g) {
     HybEngine& h = *g->hy;
-    const HUK uk{ h.nd & (h.L - 1), h.ub, h.uq, h.ucb, h.lgM - h.lgR, h.uf };
+    HUK uk{ h.nd % h.L, h.ub, h.uq, h.ucb, h.xq(), h.uf };
+    uk.d1 = (h.M * (h.nd % h.L)) % h.L;   // (as hcrtW_l; the length as lg | r << 8 below, the mixed one too)
     longlong2* o = reinterpret_cast<longlong2*>(g->slot[1]);
     using KW = void (*)(const uint2*, longlong2*, const HP*, int, uint64_t, int, int, H4, HF, HUK, uint64_t, uint64_t, int, int, unsigned,
                         unsigned, unsigned, unsigned);
@@ -2426,12 +2870,15 @@ template <int NP> void hcrtw_parts(GpuEngine* g) {
         if (occ) *occ = nb;
         const unsigned pf = (unsigned)(h.nsm * std::max(nb, 1));
         return hbench_us(g, [&] {
-            kern<<<(unsigned)(h.M >> 8), 288, 0, g->st>>>(h.a, o, h.dhp, h.lgL, h.nd, h.H, h.npass, h.P4, h.hf, uk, (uint64_t)g->k,
+            kern<<<(unsigned)(h.M >> 8), 288, 0, g->st>>>(h.a, o, h.dhp, h.xL(), h.nd, h.H, h.npass, h.P4, h.hf, uk, (uint64_t)g->k,
                                                           h.kinv, h.d, h.shn, pf, 0u, 0u, 0u);
         });
     };
     int o0 = 0, om = 0;
     const double c1 = run(k_hcrtW<NP, 1, 3, 1>, nullptr), c2 = run(k_hcrtW<NP, 1, 3, 2>, nullptr), c0 = run(k_hcrtW<NP, 1, 3, 0>, &o0);
+    const double c3 = run(k_hcrtW<NP, 1, 3, 3>, nullptr);
+    std::printf("    crtW unpack and CRT alone (inputs in the L2, no stores): %.1f us; arithmetic of the kernel ~ %.1f + %.1f (parts"
+                " and carries) = %.1f us\n", c3, c3, c0 - c2, c3 + c0 - c2);
     CK(cudaFuncSetAttribute(k_hcrtW<NP, 1, 3, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
     const double cm = run(k_hcrtW<NP, 1, 3, 0>, &om);
     CK(cudaFuncSetAttribute(k_hcrtW<NP, 1, 3, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutDefault));
@@ -2440,6 +2887,21 @@ template <int NP> void hcrtw_parts(GpuEngine* g) {
     std::printf("    crtW parts: loads + stores alone %.1f us, + unpack and CRT %.1f (+%.1f), + parts and carries %.1f (+%.1f);"
                 " %d regs, %zu B spill, %zu B shared, %d blocks/SM (the largest shared carveout: %d blocks/SM, %.1f us)\n",
                 c1, c2, c2 - c1, c0, c0 - c2, fa.numRegs, (size_t)fa.localSizeBytes, (size_t)fa.sharedSizeBytes, o0, om, cm);
+    {   // the parts and the carries on the high word (FB 1, the kernel) against the general i128 code (FB 0): the time
+        // and every output digit compared
+        const size_t nw = 2 * (size_t)h.L;   // (L digits of 16 B)
+        std::vector<uint64_t> A(nw), B(nw);
+        run(k_hcrtW<NP, 1, 3, 0, 1>, nullptr);
+        CK(cudaMemcpy(A.data(), o, 8 * nw, cudaMemcpyDeviceToHost));
+        const double cg = run(k_hcrtW<NP, 1, 3, 0, 0>, nullptr);
+        CK(cudaMemcpy(B.data(), o, 8 * nw, cudaMemcpyDeviceToHost));
+        size_t nd = 0;
+        for (size_t i = 0; i < nw; i += 2) nd += (A[i] != B[i] || A[i + 1] != B[i + 1]) ? 1 : 0;
+        cudaFuncAttributes fg;
+        CK(cudaFuncGetAttributes(&fg, k_hcrtW<NP, 1, 3, 0, 0>));
+        std::printf("    crtW parts and carries: the general i128 code %.1f us (%d regs) -> on the high word (the kernel) %.1f us (%d regs);"
+                    " %s (%zu digits)\n", cg, fg.numRegs, c0, fa.numRegs, nd ? "VALUES DIFFER" : "values equal", nd ? nd : nw / 2);
+    }
 }
 template <int NP, int MT> void hcrtE_np(GpuEngine* g, int64_t* out, int x) {
     if (x == 7) hcrtE_l<NP, 7, MT>(g, out);
@@ -2616,13 +3078,13 @@ std::mutex g_l2o_mtx;
 std::map<int, int> g_l2o_kept;
 int hyb_l2ord_pick(GpuEngine* g) {
     HybEngine& h = *g->hy;
-    const int key = (h.lgM << 8) | (h.np << 4) | h.wide;
+    const int key = (h.r7 << 16) | (h.lgM << 8) | (h.np << 4) | h.wide;
     std::lock_guard<std::mutex> lk(g_l2o_mtx);
     const auto it = g_l2o_kept.find(key);
     if (it != g_l2o_kept.end()) return it->second;
     const auto t_start = std::chrono::steady_clock::now();
     double t0 = 1e300, t2 = 1e300, t3 = 1e300;
-    const bool c3 = h.lgR == HC9_LGR;   // (coli -> CRT through the L2 in chunks, 512 rows only)
+    const bool c3 = h.lgR == HC9_LGR && !h.r7;   // (coli -> CRT through the L2 in chunks, 512 rows only; not mixed)
     for (int r = 0; r < 2; ++r) {
         h.l2ord = 0;
         t0 = std::min(t0, hyb_sq_graph_us(g));
@@ -2631,11 +3093,13 @@ int hyb_l2ord_pick(GpuEngine* g) {
         if (c3) { h.l2ord = 3; t3 = std::min(t3, hyb_sq_graph_us(g)); }
     }
     const int pick = (t3 < t2 && t3 < t0) ? 3 : t2 < t0 ? 2 : 0;
-    std::printf("[GPU] L2 order bench: all primes %.1f us vs prime by prime %.1f us", t0, t2);
-    if (c3) std::printf(" vs coli -> CRT in %d chunks %.1f us", h.cch, t3);
-    std::printf(" a square -> %s (%.1f s)\n", pick == 3 ? "coli -> CRT chunks" : pick ? "prime by prime" : "all primes",
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
-    std::fflush(stdout);
+    if (!g_quiet_bench) {
+        std::printf("[GPU] L2 order bench: all primes %.1f us vs prime by prime %.1f us", t0, t2);
+        if (c3) std::printf(" vs coli -> CRT in %d chunks %.1f us", h.cch, t3);
+        std::printf(" a square -> %s (%.1f s)\n", pick == 3 ? "coli -> CRT chunks" : pick ? "prime by prime" : "all primes",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
+        std::fflush(stdout);
+    }
     g_l2o_kept[key] = pick;
     return pick;
 }
@@ -2715,7 +3179,7 @@ void hyb_ceil(GpuEngine* g) {
         // Measured on a 64 MB L2: nothing passes usefully from kernel to kernel through the L2 (colf right after crtW, crtW
         // right after block + coli: no faster than after a flush), and pinning the state digits in the L2 is slower.
         if (h.wide && h.lgR == HC9_LGR) {   // the same for k_hcolf9 (512 rows, 2 blocks per SM)
-            const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd & (h.L - 1), h.pwa, h.pwb };
+            const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd % h.L, h.pwa, h.pwb };
             const int64_t* d = g->slot[0];
             using K9 = void (*)(uint2*, const uint2*, int, int, const HP*, const int64_t*, HPK);
             auto t9 = [&](K9 kern) {   // (the same carveout and grid as the kernel)
@@ -2803,7 +3267,7 @@ void hyb_ceil(GpuEngine* g) {
                 return true;
             }();
             (void)cm;
-            const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd & (h.L - 1), h.pwa, h.pwb };
+            const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd % h.L, h.pwa, h.pwb };
             const int64_t* d = g->slot[0];
             const double f0 = hbench_us(g, [&] { k_hcolf<true, 0><<<h.nsm, HC_T, HC_SHM, g->st>>>(h.a, h.tw, h.lgM, h.np, h.dhp, d, pk); });
             const double f2 = hbench_us(g, [&] { k_hcolf<true, 2><<<h.nsm, HC_T, HC_SHM, g->st>>>(h.a, h.tw, h.lgM, h.np, h.dhp, d, pk); });
@@ -2868,7 +3332,7 @@ void hyb_wbench(GpuEngine* g) {
             u128 c = 0;
             for (int l = 0; l < 4; ++l) { c += (u128)P.w[l] * hp.p[i]; P.w[l] = (uint64_t)c; c >>= 64; }
         }
-        HF F{};   // hcrtf: c_i x R, 1 / p_i, P / p_i and P in words of 32 bits
+        HF F{};   // hcrtf: c_i x R, round(2^60 / p_i), P / p_i and P in words of 32 bits
         auto mulw = [](uint32_t* x, uint32_t m) {
             uint64_t c = 0;
             for (int l = 0; l < 8; ++l) { c += (uint64_t)x[l] * m; x[l] = (uint32_t)c; c >>= 32; }
@@ -2882,7 +3346,7 @@ void hyb_wbench(GpuEngine* g) {
             for (int j = 0; j < np; ++j)
                 if (j != i) { mulw(F.Q[i], hp.p[j]); qm = qm * hp.p[j] % p; }
             F.ci[i] = (uint32_t)(pw(qm, p - 2, p) * R % p);
-            F.ip[i] = 1.0 / (double)p;
+            F.fi[i] = ((1ull << 60) + p / 2) / p;
         }
         const int shn = (int)(g->n - hpos(L - 1, nd, lgL));
         HP* dhp = nullptr;
@@ -2924,7 +3388,7 @@ void hyb_wbench(GpuEngine* g) {
         const double cf = hbench_us(g, [&] {
             k_hcolf<true><<<h.nsm, HC_T, HC_SHM, g->st>>>(a, tw, lgM, np, dhp, (const int64_t*)dg, pk); });
         const double bl = hbench_us(g, [&] {
-            k_hblock11<0><<<(unsigned)((M >> 11) * np / 2), 256, 0, g->st>>>(a, tw, itw, lgM, dhp, pfb, ht, iht, 0); });
+            k_hblock11<0><<<(unsigned)((M >> 11) * np / 2), 256, 0, g->st>>>(a, tw, itw, lgM, dhp, pfb, ht, iht, 0, nullptr, nullptr); });
         const double ci = hbench_us(g, [&] { k_hcoli<<<h.nsm, HC_T, HC_SHM, g->st>>>(a, itw, lgM, np, dhp, ucq, 0); });
         const unsigned gm = (unsigned)(M >> 8);
         const double cr = hbench_us(g, [&] {
@@ -2950,13 +3414,216 @@ void hyb_wbench(GpuEngine* g) {
             cudaFree(x);
     }
 }
+// COLBENCH, the fused column pass (narzedzia/projekt_2przejscia.md, step 3): its memory pattern alone. A tile = CG
+// columns x RW rows x np primes (all primes at once: the CRT needs them) in shared memory, loaded, then stored back
+// in place (a permuted shared read, garbage data), the L2 prefetch of the next tile as k_hcoli9; persistent blocks
+// (grid = SMs x blocks per SM). The array as np x RW rows x M / RW columns.
+template <int RW, int CG, int NT> __global__ void __launch_bounds__(NT) k_h2pmem(uint2* a, size_t M, int np, unsigned ntl) {
+    extern __shared__ uint2 s2[];
+    const size_t q = M / RW;
+    const unsigned n1 = RW * CG, nall = n1 * (unsigned)np;
+    for (unsigned t = blockIdx.x; t < ntl; t += gridDim.x) {
+        const unsigned tn = t + gridDim.x;
+        if (tn < ntl)
+            for (unsigned i = threadIdx.x; i < RW * (unsigned)np; i += NT)   // (a row of a tile: CG x 8 B <= 64 B)
+                l2pf(a + (size_t)(i / RW) * M + (size_t)(i % RW) * q + (size_t)tn * CG);
+        for (unsigned i = threadIdx.x; i < nall; i += NT) {
+            const unsigned c = i / n1, r = (i % n1) / CG, col = i % CG;
+            s2[i] = a[(size_t)c * M + (size_t)r * q + (size_t)t * CG + col];
+        }
+        __syncthreads();
+        for (unsigned i = threadIdx.x; i < nall; i += NT) {
+            const unsigned c = i / n1, r = (i % n1) / CG, col = i % CG;
+            a[(size_t)c * M + (size_t)r * q + (size_t)t * CG + col] = s2[i ^ CG];   // (another row's value)
+        }
+        __syncthreads();
+    }
+}
+// cp.async (sm_80+): 8 B global -> shared without the registers, in groups
+__device__ __forceinline__ void cpa8(void* s, const void* gp) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(gp));
+}
+__device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void cpa_wait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+// the same, overlapped as the fused kernel would run: prime c of the tile before stored and prime c of this tile
+// loaded by cp.async into the same place right after (a thread keeps its positions: no barrier), all primes in flight
+template <int RW, int CG, int NT> __global__ void __launch_bounds__(NT) k_h2pmem2(uint2* a, size_t M, int np, unsigned ntl) {
+    extern __shared__ uint2 s2[];
+    const size_t q = M / RW;
+    const unsigned n1 = RW * CG;
+    unsigned tp = 0xFFFFFFFFu;
+    for (unsigned t = blockIdx.x; t < ntl; t += gridDim.x) {
+        const unsigned tn = t + gridDim.x;
+        if (tn < ntl)
+            for (unsigned i = threadIdx.x; i < RW * (unsigned)np; i += NT)
+                l2pf(a + (size_t)(i / RW) * M + (size_t)(i % RW) * q + (size_t)tn * CG);
+        for (int c = 0; c < np; ++c) {
+            for (unsigned i = threadIdx.x; i < n1; i += NT) {
+                const size_t o = (size_t)c * M + (size_t)(i / CG) * q + i % CG;
+                if (tp != 0xFFFFFFFFu) a[o + (size_t)tp * CG] = s2[c * n1 + i];
+                cpa8(&s2[c * n1 + i], a + o + (size_t)t * CG);
+            }
+            cpa_commit();
+        }
+        cpa_wait0();
+        tp = t;
+    }
+    if (tp != 0xFFFFFFFFu)
+        for (int c = 0; c < np; ++c)
+            for (unsigned i = threadIdx.x; i < n1; i += NT)
+                a[(size_t)c * M + (size_t)(i / CG) * q + i % CG + (size_t)tp * CG] = s2[c * n1 + i];
+}
+template <int RW, int CG, int NT, bool OV = false> void h2pmem_line(GpuEngine* g) {
+    HybEngine& h = *g->hy;
+    const size_t shm = sizeof(uint2) * RW * CG * h.np;
+    auto kern = OV ? k_h2pmem2<RW, CG, NT> : k_h2pmem<RW, CG, NT>;
+    CK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
+    CK(cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
+    int nb = 0;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kern, NT, shm));
+    const unsigned ntl = (unsigned)(h.M / RW / CG), gr = (unsigned)(h.nsm * std::max(nb, 1));
+    const double us = hbench_us(g, [&] { kern<<<gr, NT, shm, g->st>>>(h.a, h.M, h.np, ntl); });
+    std::printf("    fused column pass, memory alone: %3d rows x %d columns x %d primes (%5.1f KB, %3d threads, %d blocks/SM)%s: %6.1f us  %6.1f GB/s\n",
+                RW, CG, h.np, shm / 1024.0, NT, nb, OV ? ", overlapped (cp.async)" : "", us, 2.0 * 8 * h.M * h.np / (us * 1000.0));
+}
 void hyb_bench(GpuEngine* g) {
     HybEngine& h = *g->hy;
+    if (h.r7) {   // the mixed length: k_hblock7 alone (256 / 512 threads, with and without the arithmetic) and the square
+        const unsigned gb = (unsigned)(h.M / 3584) * (unsigned)h.np;
+        auto blk = [&](auto kern, unsigned nt) {
+            const unsigned pf = hpfd(h, kern, (int)nt);
+            int nb = 0;
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kern, (int)nt, 0));
+            cudaFuncAttributes fa;
+            CK(cudaFuncGetAttributes(&fa, kern));
+            const double us = hbench_us(g, [&] {
+                kern<<<gb, nt, 0, g->st>>>(h.a, h.tw, h.itw, h.xM(), h.dhp, pf, 0u, nullptr, nullptr, h.ht7, h.iht7);
+            });
+            std::printf("    k_hblock7 %u threads: %.1f us (%d blocks/SM, %d regs, %zu B spill)", nt, us, nb, fa.numRegs,
+                        (size_t)fa.localSizeBytes);
+            return us;
+        };
+        std::printf("[GPU COLBENCH] mixed length 7*2^%d complex x %d primes, a read + write of the array %.1f MB\n", h.lgM, h.np,
+                    2.0 * 8 * h.M * h.np / 1048576.0);
+        blk(k_hblock7<0, 256, 0>, 256); std::printf("\n");
+        blk(k_hblock7<0, 256, 1>, 256); std::printf("  <- no arithmetic\n");
+        blk(k_hblock7<0, 512, 0>, 512); std::printf("\n");
+        blk(k_hblock7<0, 512, 1>, 512); std::printf("  <- no arithmetic\n");
+        // the column passes and the CRT: the kernel, the memory alone and the arithmetic alone (the budget of a fused
+        // column pass: its memory overlaps, its arithmetic adds up - narzedzia/projekt_2przejscia.md)
+        const int np = h.np;
+        const int64_t* d = g->slot[0];
+        const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd % h.L, h.pwa, h.pwb };
+        auto colf = [&](auto kern, const char* name, unsigned gr = 0) {   // gr: the grid (0: the kernel's)
+            hbench_line(g, name, kern, HC9_T, hbench_us(g, [&] {
+                kern<<<gr ? gr : h.cgf, HC9_T, HC9_SHM, g->st>>>(h.a, h.tw, h.xM(), np, h.dhp, d, pk); }), HC9_SHM);
+        };
+        auto coli = [&](auto kern, const char* name, unsigned po = 0, unsigned gr = 0) {   // po 1: the prime as the outer tile index
+            hbench_line(g, name, kern, HC9_T, hbench_us(g, [&] {
+                kern<<<gr ? gr : h.cgi, HC9_T, HC9_SHM, g->st>>>(h.a, h.itw, h.xM(), np, h.dhp, h.ucq, 0u, 0u, 0u, po); }), HC9_SHM);
+        };
+        colf(k_hcolf9<true, 0>, "k_hcolf9 (pack + fwd)");
+        colf(k_hcolf9<true, 1>, "k_hcolf9 memory + shared");
+        colf(k_hcolf9<true, 4>, "k_hcolf9 loads + stores");
+        colf(k_hcolf9<true, 5>, "k_hcolf9 arithmetic alone");
+        colf(k_hcolf9<true, 6>, "k_hcolf9 pack arithmetic alone");
+        coli(k_hcoli9<1, 0>, "k_hcoli9 (inv, UC)");
+        coli(k_hcoli9<1, 1>, "k_hcoli9 memory + shared");
+        coli(k_hcoli9<1, 6>, "k_hcoli9 mem + sh, no L2 prefetch");
+        coli(k_hcoli9<1, 1>, "k_hcoli9 mem + sh, prime outer", 1u);
+        coli(k_hcoli9<1, 0>, "k_hcoli9 (inv, UC), prime outer", 1u);
+        coli(k_hcoli9<1, 5>, "k_hcoli9 arithmetic alone");
+        {   // the block + coli part of the square as the square runs it (L2 order 0, 1, 2), against the sum of the parts:
+            // how much of coli the L2 order really reads from the L2
+            auto line = [&](const char* name, double us) {
+                std::printf("    %-34s %7.1f us\n", name, us);
+            };
+            const double b = hbench_us(g, [&] { hyb_block<0>(g, h.a); });
+            const double ci = hbench_us(g, [&] { hcoli_l(g, h.a, np, 0, g->st); });
+            const double cp = hbench_us(g, [&] { for (int c = 0; c < np; ++c) hcoli_l(g, h.a, 1, (unsigned)c, g->st); });
+            const double bp = hbench_us(g, [&] { for (int c = 0; c < np; ++c) hyb_block<0>(g, h.a, c); });
+            line("block, all primes in one launch", b);
+            line("block, prime by prime (7 launches)", bp);
+            line("coli9, all primes in one launch", ci);
+            line("coli9, prime by prime (7 launches)", cp);
+            const double o0 = hbench_us(g, [&] { hyb_block<0>(g, h.a); hcoli_l(g, h.a, np, 0, g->st); });
+            const double o1 = hbench_us(g, [&] { hyb_blkinv_l2<0>(g, h.a); });
+            const double o2 = hbench_us(g, [&] { hyb_blkinv_l2o<0>(g, h.a); });
+            std::printf("    block + coli, L2 order 0 (all, all)  %7.1f us (the parts %.1f)\n", o0, b + ci);
+            std::printf("    block + coli, L2 order 1 (by prime)  %7.1f us (the parts %.1f, the L2 saves %.1f)\n", o1, bp + cp, bp + cp - o1);
+            std::printf("    block + coli, L2 order 2 (2 streams) %7.1f us (the square uses order %d)\n", o2, h.l2ord);
+        }
+        // the fused column pass (coli + CRT + carries + pack + colf in one pass over the memory): its memory pattern
+        h2pmem_line<256, 4, 512>(g);
+        h2pmem_line<256, 4, 256>(g);
+        h2pmem_line<128, 4, 256>(g);
+        h2pmem_line<128, 8, 512>(g);
+        h2pmem_line<512, 2, 512>(g);
+        h2pmem_line<64, 8, 256>(g);
+        h2pmem_line<256, 4, 256, true>(g);
+        h2pmem_line<256, 4, 512, true>(g);
+        h2pmem_line<128, 8, 512, true>(g);
+        // the arithmetic of the column passes with 1 block per SM (8 warps: the fused kernel's 56 KB tile) against 2
+        colf(k_hcolf9<true, 5>, "k_hcolf9 arithmetic, 1 block/SM", h.nsm);
+        coli(k_hcoli9<1, 5>, "k_hcoli9 arithmetic, 1 block/SM", 0, h.nsm);
+        if (np == 7) hcrtw_parts<7>(g);
+        else if (np == 6) hcrtw_parts<6>(g);
+        else hcrtw_parts<5>(g);
+        // LOTR_GPU_ENERGY=s (s seconds each, 10 suggested: 2 s do not heat the card up to its power limit): the energy
+        // at the power limit (NVML) of the square as the test runs it and of its kernels, with the memory and the
+        // arithmetic of colf9 and block7 apart - what a cut of instructions or bytes is worth when the power limit
+        // sets the clock (the speed of a test = the power limit / the joules of a square)
+        if (const char* es = std::getenv("LOTR_GPU_ENERGY")) {
+            const double secs = std::max(1.0, std::atof(es));
+            if (!hnvml(g->device).ok) std::printf("    energy: NVML not available\n");
+            else {
+                auto line = [&](const char* name, const HEn& e, double ref = 0) {
+                    std::printf("    energy %-34s %7.1f us %7.2f mJ %5.0f W %5u MHz", name, e.us, e.mj, e.w, e.mhz);
+                    if (ref > 0) std::printf("  (%4.1f%% of the square)", 100.0 * e.mj / ref);
+                    std::printf("\n");
+                    std::fflush(stdout);
+                };
+                cudaGraph_t gr;
+                cudaGraphExec_t ge;
+                CK(cudaStreamBeginCapture(g->st, cudaStreamCaptureModeThreadLocal));
+                for (int i = 0; i < 16; ++i) hyb_square_once(g, 0);
+                CK(cudaStreamEndCapture(g->st, &gr));
+                hyb_graph_l2(g, gr);
+                CK(cudaGraphInstantiate(&ge, gr, 0));
+                const double qs = hbench_us(g, [&] { CK(cudaGraphLaunch(ge, g->st)); }) / 16;
+                HEn sq = henergy(g, [&] { CK(cudaGraphLaunch(ge, g->st)); }, 2, secs);
+                cudaGraphExecDestroy(ge);
+                cudaGraphDestroy(gr);
+                sq.us /= 16;
+                sq.mj /= 16;
+                std::printf("[GPU ENERGY] %.0f s each, sustained; the square short (12 graphs, cold card) %.1f us\n", secs, qs);
+                line("square (CUDA Graph, as the test)", sq);
+                const double R = sq.mj;
+                auto kf = [&](auto kern) { kern<<<h.cgf, HC9_T, HC9_SHM, g->st>>>(h.a, h.tw, h.xM(), np, h.dhp, d, pk); };
+                line("colf9", henergy(g, [&] { kf(k_hcolf9<true, 0>); }, 16, secs), R);
+                line("colf9 memory + shared alone", henergy(g, [&] { kf(k_hcolf9<true, 1>); }, 16, secs), R);
+                line("colf9 arithmetic alone", henergy(g, [&] { kf(k_hcolf9<true, 5>); }, 16, secs), R);
+                line("block7 + coli9 (L2 order 2, the test)", henergy(g, [&] { hyb_blkinv_l2o<0>(g, h.a); }, 16, secs), R);
+                line("block7", henergy(g, [&] { hyb_block<0>(g, h.a); }, 16, secs), R);
+                {
+                    auto kb = k_hblock7<0, 256, 1>;
+                    const unsigned pf = hpfd(h, kb, 256);
+                    line("block7 without arithmetic", henergy(g, [&] {
+                        kb<<<gb, 256, 0, g->st>>>(h.a, h.tw, h.itw, h.xM(), h.dhp, pf, 0u, nullptr, nullptr, h.ht7, h.iht7);
+                    }, 16, secs), R);
+                }
+                line("coli9 (all primes)", henergy(g, [&] { hcoli_l(g, h.a, np, 0, g->st); }, 16, secs), R);
+                line("crtW", henergy(g, [&] { hcrtE(g, g->slot[1]); }, 16, secs), R);
+            }
+        }
+        std::fflush(stdout);
+        return;
+    }
     const int np = h.np, lgM = h.lgM;
     const size_t M = h.M;
     const int64_t* d = g->slot[0];
     uint2* a = h.a;
-    const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd & (h.L - 1), h.pwa, h.pwb };
+    const HPK pk{ h.tl, h.th, h.thm, h.pkh, h.pkl, h.nd % h.L, h.pwa, h.pwb };
     std::printf("[GPU COLBENCH] HYBRID 2^%d complex x %d primes: us per launch%s%s%s%s\n", lgM, np, h.pwa ? " (pack table)" : "",
                 h.uf ? " (unpack table)" : "", h.wide ? " (wide digits)" : "", h.crtf ? " (fractional CRT)" : "");
     if (h.wide) {   // (the kernels below are those of the 40-bit digits: only the square as a whole)
@@ -3055,9 +3722,57 @@ void hyb_mul(GpuEngine* g, int dst, int x, int y) {
         hyb_block<1>(g, h.a);
         hyb_fwd(g, g->slot[y], h.b2);
         hyb_block<1>(g, h.b2);
-        k_hpmul<<<grid(h.M * h.np), 256, 0, g->st>>>(h.a, h.b2, h.lgM, h.np, h.dhp);
+        k_hpmul<<<grid(h.M * h.np), 256, 0, g->st>>>(h.a, h.b2, h.xM(), h.np, h.dhp);
         hyb_block<2>(g, h.a);
     }
+    hyb_invfin(g, g->slot[dst]);
+}
+// P-1: the stored transforms (forward + the forward half of the block, as the operands of hyb_mul)
+void hyb_fwdT(GpuEngine* g, uint2* t, int slot) {
+    hyb_fwd(g, g->slot[slot], t);
+    hyb_block<1>(g, t);
+}
+// The P-1 products fused as the square (hyb_square_once, the same order of the passes and L2ORD paths): the block
+// multiplies by the stored transform (MODE 3) or by the difference of two (MODE 4) between its forward and inverse
+// halves, so the product costs about a square (100M 5080: ~1.9 ms -> ~1.2 ms). LOTR_PM1_NOFUSE=1: the old path
+// (block<1>, k_hpmul(d), block<2>, the same values bit for bit).
+bool hyb_pm1_nofuse() {
+    static const bool v = std::getenv("LOTR_PM1_NOFUSE") != nullptr;
+    return v;
+}
+template <int MODE> void hyb_mul_fused(GpuEngine* g, int dst, int x, const uint2* t1, const uint2* t2) {
+    HybEngine& h = *g->hy;
+    hyb_fwd(g, g->slot[x], h.a);
+    if (h.l2ord == 3) {
+        hyb_block<MODE>(g, h.a, -1, t1, t2);
+        hyb_colicrt(g, g->slot[dst]);
+    }
+    else if (h.l2ord) {
+        if (h.l2ord == 2) hyb_blkinv_l2o<MODE>(g, h.a, t1, t2);
+        else hyb_blkinv_l2<MODE>(g, h.a, t1, t2);
+        hyb_finish(g, g->slot[dst]);
+    }
+    else {
+        hyb_block<MODE>(g, h.a, -1, t1, t2);
+        hyb_invfin(g, g->slot[dst]);
+    }
+}
+void hyb_mul_t(GpuEngine* g, int dst, int x, const uint2* t) {
+    if (!hyb_pm1_nofuse()) { hyb_mul_fused<3>(g, dst, x, t, nullptr); return; }
+    HybEngine& h = *g->hy;
+    hyb_fwd(g, g->slot[x], h.a);
+    hyb_block<1>(g, h.a);
+    k_hpmul<<<grid(h.M * h.np), 256, 0, g->st>>>(h.a, t, h.xM(), h.np, h.dhp);
+    hyb_block<2>(g, h.a);
+    hyb_invfin(g, g->slot[dst]);
+}
+void hyb_mul_td(GpuEngine* g, int dst, int x, const uint2* tg, const uint2* tb) {
+    if (!hyb_pm1_nofuse()) { hyb_mul_fused<4>(g, dst, x, tg, tb); return; }
+    HybEngine& h = *g->hy;
+    hyb_fwd(g, g->slot[x], h.a);
+    hyb_block<1>(g, h.a);
+    k_hpmuld<<<grid(h.M * h.np), 256, 0, g->st>>>(h.a, tg, tb, h.xM(), h.np, h.dhp);
+    hyb_block<2>(g, h.a);
     hyb_invfin(g, g->slot[dst]);
 }
 
@@ -3072,8 +3787,8 @@ void hyb_set(GpuEngine* g, int slot, const mpz_t v) {
     auto word = [&](size_t i) { return i < w.size() ? w[i] : (uint64_t)0; };
     i128 carry = 0;
     for (size_t t = 0; t < h.L; ++t) {   // (digits up to 96 bits, i128; the wide digits as lo, hi)
-        const uint64_t e0 = hpos(t, h.nd, h.lgL);
-        const int b = (int)(hpos(t + 1, h.nd, h.lgL) - e0);
+        const uint64_t e0 = hpos(t, h.nd, h.xL());
+        const int b = (int)(hpos(t + 1, h.nd, h.xL()) - e0);
         const size_t i = e0 >> 6;
         const int sh = (int)(e0 & 63);
         u128 x = (((u128)word(i + 1) << 64) | word(i)) >> sh;
@@ -3081,7 +3796,12 @@ void hyb_set(GpuEngine* g, int slot, const mpz_t v) {
         i128 f = (i128)(x & (((u128)1 << b) - 1)) + carry;
         carry = 0;
         if (t + 1 < h.L && f >= ((i128)1 << (b - 1))) { f -= (i128)1 << b; carry = 1; }
-        if (h.wide) { g->host[2 * t] = (int64_t)(uint64_t)f; g->host[2 * t + 1] = (int64_t)(f >> 64); }
+        if (h.wide) {   // (sign + magnitude, as k_hcrtW writes them)
+            uint64_t x, y;
+            hdig_enc(f, x, y);
+            g->host[2 * t] = (int64_t)x;
+            g->host[2 * t + 1] = (int64_t)y;
+        }
         else g->host[t] = (int64_t)f;
     }
     CK(cudaMemcpyAsync(g->slot[slot], g->host, (h.wide ? 16 : 8) * h.L, cudaMemcpyHostToDevice, g->st));
@@ -3095,10 +3815,9 @@ bool hyb_get(GpuEngine* g, int slot, mpz_t v) {
     std::vector<uint64_t> w((size_t)(h.nd / 64) + 4, 0);
     i128 carry = 0;
     for (size_t t = 0; t < h.L; ++t) {
-        const uint64_t e0 = hpos(t, h.nd, h.lgL);
-        const int b = (int)(hpos(t + 1, h.nd, h.lgL) - e0);
-        const i128 x = h.wide ? (i128)(((u128)(uint64_t)g->host[2 * t + 1] << 64) | (uint64_t)g->host[2 * t])
-                              : (i128)g->host[t];
+        const uint64_t e0 = hpos(t, h.nd, h.xL());
+        const int b = (int)(hpos(t + 1, h.nd, h.xL()) - e0);
+        const i128 x = h.wide ? hdig_dec((uint64_t)g->host[2 * t], (uint64_t)g->host[2 * t + 1]) : (i128)g->host[t];
         const double lim = (t + 1 < h.L) ? std::ldexp(1.0, b - 1) + 1 : h.Dt;
         if ((double)x > lim || (double)x < -lim) ok = false;
         const i128 s = x + carry;

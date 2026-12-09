@@ -192,6 +192,64 @@ std::vector<uint64_t> execute_sparse_streaming_sieve(
 }
 
 // =========================================================================
+// SPARSE SIEVE OF (k, n) PAIRS WITH SEVERAL n (ZERO-COPY OFFLOAD)
+// =========================================================================
+std::vector<std::pair<uint64_t, unsigned>> execute_sparse_multi_streaming_sieve(
+    const std::vector<std::pair<uint64_t, unsigned>>& pairs,
+    uint64_t pstart,
+    uint64_t pmax)
+{
+    if (pairs.empty()) return {};
+    const uint32_t num = (uint32_t)pairs.size();
+    std::vector<uint64_t> ks(num);
+    std::vector<uint32_t> ns(num);
+    for (uint32_t i = 0; i < num; ++i) { ks[i] = pairs[i].first; ns[i] = pairs[i].second; }
+
+    uint64_t sqrt_pmax = (uint64_t)std::sqrt(pmax);
+    std::vector<bool> is_prime_small(sqrt_pmax + 1, true);
+    is_prime_small[0] = is_prime_small[1] = false;
+    for (uint64_t i = 2; i * i <= sqrt_pmax; ++i) {
+        if (is_prime_small[i]) {
+            for (uint64_t j = i * i; j <= sqrt_pmax; j += i) is_prime_small[j] = false;
+        }
+    }
+    std::vector<uint64_t> small_primes;
+    for (uint64_t i = 2; i <= sqrt_pmax; ++i) {
+        if (is_prime_small[i]) small_primes.push_back(i);
+    }
+    load_small_primes_to_gpu(small_primes.data(), small_primes.size());
+
+    const uint64_t WINDOW_SIZE = 512000000ULL;
+    const uint64_t MAX_BATCH = 150000000;
+    const uint32_t nseg = init_sparse_multi_gpu_sieve(ks.data(), ns.data(), num, MAX_BATCH);
+
+    std::cout << "Starting ZCSieve GPU for " << num << " candidates with " << nseg << " different N, from P=" << pstart
+              << " to Pmax=" << pmax << "..." << std::endl;
+
+    const uint64_t current_pstart = (pstart % 2 == 0) ? pstart : pstart - 1;
+    for (uint64_t win_start = current_pstart; win_start < pmax; win_start += WINDOW_SIZE) {
+        const uint64_t current_window = std::min(WINDOW_SIZE, pmax - win_start);
+        generate_sieve_window_on_gpu_vram(win_start, current_window, small_primes.size());
+        const int current_batch_size = extract_sparse_primes_on_gpu(win_start, current_window, pmax);
+        if (current_batch_size >= 100000000) {
+            process_sparse_multi_prime_batch_gpu_from_vram();
+            std::cout << "\r[SPARSE STREAM] Processed to P = " << std::min<uint64_t>(win_start + current_window, pmax) << "..." << std::flush;
+        }
+    }
+    process_sparse_multi_prime_batch_gpu_from_vram();
+    std::cout << "\n[SPARSE STREAM] The list check has been completed!" << std::endl;
+
+    std::vector<uint8_t> h_is_active(num);
+    finalize_sparse_multi_gpu_sieve(h_is_active.data());
+
+    std::vector<std::pair<uint64_t, unsigned>> surviving;
+    for (uint32_t i = 0; i < num; ++i)
+        if (h_is_active[i] == 1) surviving.push_back(pairs[i]);
+    std::cout << "[SPARSE DONE] Candidates after sieve: " << surviving.size() << " of " << num << std::endl;
+    return surviving;
+}
+
+// =========================================================================
 // SIEVE FOR N RANGE (FIXED K) (ZERO-COPY OFFLOAD)
 // =========================================================================
 std::vector<uint32_t> execute_n_range_streaming_sieve(

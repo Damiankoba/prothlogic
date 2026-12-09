@@ -12,6 +12,7 @@
 #include "storage_core.h"
 #include "log_config.h"
 #include "gpu_proth_engine.h"
+#include "pm1.h"
 #include <algorithm>
 #include <iostream>
 #include <iomanip>
@@ -68,6 +69,7 @@ static std::string fmt_duration(double sec);
 // =====================================================================
 static std::atomic<unsigned long long> g_b_done{ 0 };
 static std::atomic<unsigned long long> g_b_primes{ 0 };
+static std::atomic<unsigned long long> g_b_factors{ 0 };   // P-1 factors in this run (the batch line of --pm1-only)
 // Squarings done by all workers in this run, the tests still running included: an ETA from finished candidates
 // alone jumps when workers start and end together. ETA = elapsed * (all squarings - done) / done
 // (g_batch_total_iters, cli.cpp).
@@ -81,6 +83,7 @@ void batch_progress_start() {
     g_b_t0 = std::chrono::steady_clock::now();
     g_b_done = 0;
     g_b_primes = 0;
+    g_b_factors = 0;
     g_b_iters = 0;
     g_b_fin_iters = 0;
     g_b_next_line = 0;
@@ -118,8 +121,9 @@ static void batch_print(bool force) {
         have_eta = true;
     }
     std::ostringstream ps;
-    ps << std::fixed << std::setprecision(1) << "Batch: " << done << " / " << total << " (" << pct << "%) | primes: "
-       << g_b_primes.load() << " | elapsed " << fmt_duration(el);
+    ps << std::fixed << std::setprecision(1) << "Batch: " << done << " / " << total << " (" << pct << "%) | "
+       << (pm1_only() ? "factors: " : "primes: ") << (pm1_only() ? g_b_factors.load() : g_b_primes.load())
+       << " | elapsed " << fmt_duration(el);
     if (done < total) ps << " | ETA " << (have_eta ? fmt_duration(eta) : std::string("?"));   // finished: no ETA
     std::lock_guard<std::mutex> lock(g_io_mutex);
     if (g_stdout_tty) {
@@ -716,6 +720,10 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
     unsigned long gec_inject_at = 0;
     bool gec_injected = false;
     if (const char* e = std::getenv("LOTR_GEC_INJECT")) gec_inject_at = std::strtoul(e, nullptr, 10);
+    // LOTR_GEC_INJECT_TIMES=t: the error repeats in t runs of that segment (t = 2 with a statistical plan: the rebuild
+    // by the worst case, as after a real overflow of the bound)
+    unsigned gec_inject_left = 1;
+    if (const char* e = std::getenv("LOTR_GEC_INJECT_TIMES")) gec_inject_left = std::max(1ul, std::strtoul(e, nullptr, 10));
 
     GpuEngine* g = nullptr;
     try {
@@ -737,6 +745,51 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
                 if (g_batch_agg && !g_detail) std::cout << "  [GPU] plan: " << info << std::endl;
                 else std::cout << "  [GPU] " << k << "*2^" << n << "+1: " << info << std::endl;
                 last_info = info;
+            }
+        }
+        // --pm1: P-1 first, on the same engine (pm1.cpp). Only before a test that is at most a quarter done: later the
+        // part of the test it can save is smaller than its cost. A factor ends the candidate (composite.txt line).
+        // --pm1-only: P-1 alone (whatever the test's progress), the card goes to the next candidate without a test.
+        if (pm1_enabled()) {
+            const bool only = pm1_only();
+            if (only || recovered_i <= (uint64_t)(n - 1) / 4) {
+                // several candidates at once (batch line): only the factors and the warnings, the rest (also the
+                // "no factor" result of each candidate) with --detail
+                const bool quiet = g_batch_agg && !g_detail;
+                Pm1Out po;
+                po.line = [quiet](const std::string& s) {
+                    if (quiet && s.compare(0, 3, "[!]") != 0 && s.find("WARNING") == std::string::npos) return;
+                    std::lock_guard<std::mutex> lock(g_io_mutex);
+                    clear_live_line();
+                    std::cout << "  " << s << std::endl;
+                };
+                // (no P-1 progress lines: the batch line is refreshed instead - with --pm1-only no Proth test does it)
+                if (only) po.work = [](uint64_t u) { g_b_iters.fetch_add(u); };   // the batch ETA from the P-1 work
+                if (quiet) po.live = [](const std::string&) { if (g_stdout_tty) batch_print(false); };
+                else if (g_progress && g_progress_tty && !g_batch_agg)
+                    po.live = [](const std::string& s) {
+                        std::lock_guard<std::mutex> lock(g_io_mutex);
+                        print_live_line(s);
+                    };
+                if (pm1_run_gpu(g, k, n, z.N, po) == 1) {
+                    ++g_b_factors;
+                    gpu_destroy(g);
+                    g = nullptr;
+                    std::remove(db_file.c_str());
+                    std::remove((db_file + ".time").c_str());
+                    return 0;
+                }
+                if (only) {   // (a test checkpoint of this candidate, if any, stays as it is)
+                    gpu_destroy(g);
+                    g = nullptr;
+                    return 0;
+                }
+            }
+            else {
+                std::lock_guard<std::mutex> lock(g_io_mutex);
+                clear_live_line();
+                std::cout << "  [P-1] " << k << "*2^" << n << "+1: skipped, the test is already "
+                          << (int)(100.0 * (double)recovered_i / (double)(n - 1)) << "% done" << std::endl;
             }
         }
         gpu_set(g, GPU_X, z.Y);
@@ -801,7 +854,7 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
                     gpu_square(g, GPU_X, c1);
                     gpu_poke(g, GPU_X);   // simulated memory/computation error
                     gpu_square(g, GPU_X, L - c1);
-                    gec_injected = true;
+                    gec_injected = --gec_inject_left == 0;
                     std::lock_guard<std::mutex> lock(g_io_mutex);
                     clear_live_line();
                     std::cerr << "\n[GEC-TEST] injected error after iteration" << gec_inject_at << " (GPU)" << std::endl;
@@ -839,6 +892,31 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
                 std::cerr << "\n[!] GERBICZ-LI CHECK FAILED (GPU" << (bounds_fail ? ", digits out of bounds" : "")
                           << "): computation error in segment of iterations" << current_i << ".." << (current_i + steps_to_do)
                           << std::endl;
+                // a statistical plan (WIDE 6, or the mixed length beyond its worst case) failing the same segment twice
+                // in a row: an overflow of the CRT bound repeats, a hardware glitch usually does not. The engine is
+                // rebuilt by the worst case and the test goes on from v_0 (verified; the value does not depend on the
+                // plan), so the result stays valid. LOTR_GPU_WIDE forces its plan: no rebuild then.
+                if (consecutive_failures >= 2 && gpu_statistical(g) && !std::getenv("LOTR_GPU_WIDE")) {
+                    gpu_get(g, GPU_V0, z.Y);
+                    gpu_destroy(g);
+                    g = nullptr;
+                    std::string info2;
+                    gpu_set_strict(true);
+                    try { g = gpu_create(n, k, device, info2); }
+                    catch (...) { gpu_set_strict(false); throw; }
+                    gpu_set_strict(false);
+                    if (!g) {
+                        std::cerr << "[GPU] " << k << "*2^" << n << "+1: no worst-case plan (" << info2
+                                  << ") - the card hands the candidate back (checkpoint kept)." << std::endl;
+                        return -1;
+                    }
+                    std::cout << "    -> [GPU] " << k << "*2^" << n << "+1: statistical plan failed twice in a row, "
+                              << "continuing on the worst-case plan from iteration " << current_i << " (result stays valid): "
+                              << info2 << std::endl;
+                    gpu_set(g, GPU_X, z.Y);
+                    consecutive_failures = 0;
+                    continue;
+                }
                 if (consecutive_failures >= 5) {
                     std::cerr << "[FATAL] k=" << k << " n=" << n << ": " << consecutive_failures
                               << " failed verifications in a row on the GPU from iteration " << current_i

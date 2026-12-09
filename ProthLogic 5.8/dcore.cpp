@@ -8,6 +8,7 @@
 #include "log_config.h"
 #include "proth_logic.h"
 #include "gpu_proth_engine.h"
+#include "pm1.h"
 #include <thread>
 #include <vector>
 #include <string>
@@ -621,7 +622,10 @@ void dispatch(const std::vector<Task>& tasks, int max_concurrent_tasks, int thre
             // same n, k and this takes its kept result)
             n_gpu = (int)std::min((size_t)gpu_streams_auto(actual_n, sample_k, gpu_items.size()), gpu_items.size());
             if (n_gpu < 1) n_gpu = 1;
-            if (gpu_only) std::cout << "[GPU] " << why << ": GPU only, " << n_gpu << " candidate(s) at once on the card\n";
+            if (gpu_only) {   // (P-1 alone: the count is in the "Starting P-1" line; this one with --detail)
+                if (!pm1_only() || g_detail)
+                    std::cout << "[GPU] " << why << ": GPU only, " << n_gpu << " candidate(s) at once on the card\n";
+            }
             else if (n_gpu == 1) std::cout << "[GPU] " << why << ": one more worker on the queue\n";
             else std::cout << "[GPU] " << why << ": " << n_gpu << " more workers on the queue (" << n_gpu
                            << " candidates at once on the card)\n";

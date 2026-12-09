@@ -32,6 +32,7 @@
 #include "log_config.h"
 #include "fft_engine.h"
 #include "gpu_proth_engine.h"
+#include "pm1.h"
 #include "checkpoint_manager.h"
 
 bool g_detail = false;
@@ -212,6 +213,10 @@ struct ProthOptions {
     bool gpu = false;             // --gpu: the NVIDIA card tests candidates too (one more worker on the same queue)
     bool gpu_only = false;        // --gpu-only: only the card tests (no CPU workers, no CPU calibration)
     std::vector<std::pair<uint64_t, unsigned>> file_pairs;   // --in-file alone, several k and several N: (k, n) per line
+    bool multi_sieve = false;     // file_pairs sieved first (--sparse-sieve / --pstart / --sieve-only)
+    uint64_t pm1_b1 = 0;          // --pm1 B1: P-1 before every test on the card (pm1.cpp); 0 = off
+    uint64_t pm1_b2 = 0;          // --pm1-b2 B2 (0: 30 x B1)
+    bool pm1_only = false;        // --pm1-only: P-1 alone, no Proth tests (always on the card alone)
 };
 
 // --in-file without --n / --n-start: k and N come from the file (lines "k 2 n 1"). One N -> as --n N;
@@ -238,11 +243,9 @@ static bool detect_file_mode(ProthOptions& opt) {
         opt.n_end = n_hi;
     }
     else {
-        if (opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only) {
-            std::cerr << "[ERROR] Sieving a file needs one N (or one k) in it; " << opt.in_file
-                      << " has several of both - give --n N to take only that N\n";
-            return false;
-        }
+        // several k and several N: every line its own test; with --sparse-sieve / --pstart / --sieve-only the pairs are
+        // sieved first, all N in one pass (execute_sparse_multi_streaming_sieve)
+        opt.multi_sieve = opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only;
         opt.file_pairs = std::move(pairs);
     }
     return true;
@@ -357,6 +360,9 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
         else if (arg == "--pin") opt.pin = true;
         else if (arg == "--gpu") opt.gpu = true;
         else if (arg == "--gpu-only") opt.gpu = opt.gpu_only = true;
+        else if (arg == "--pm1" && i + 1 < argc) opt.pm1_b1 = read_p(arg, argv[++i]);
+        else if (arg == "--pm1-b2" && i + 1 < argc) opt.pm1_b2 = read_p(arg, argv[++i]);
+        else if (arg == "--pm1-only") opt.pm1_only = true;
         else if (!arg.empty() && arg[0] != '-') {      // the number itself, e.g. 25902068371*2^4000168+1
             if (!expr.empty()) {
                 std::cerr << "[ERROR] Only one number can be given this way (" << expr << ", " << arg
@@ -367,6 +373,25 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
         }
     }
     if (!n_ok) return false;
+    if (opt.pm1_only) {
+        if (opt.pm1_b1 == 0) {
+            std::cerr << "[ERROR] --pm1-only needs the bounds: e.g. --pm1-only --pm1 1e6\n";
+            return false;
+        }
+        opt.gpu = opt.gpu_only = true;   // (P-1 runs on the card; no CPU workers, they would run Proth tests)
+    }
+    if (opt.pm1_b1 != 0 || opt.pm1_b2 != 0) {
+        if (opt.pm1_b1 < 100 || opt.pm1_b1 > 4000000000ull || opt.pm1_b2 > 1000000000000ull) {
+            std::cerr << "[ERROR] --pm1 B1: 100 <= B1 <= 4e9 (e.g. --pm1 1e6), --pm1-b2 B2 <= 1e12 (default 30 x B1)\n";
+            return false;
+        }
+#ifndef LOTR_GPU_ONLY   // (the GPU-only build always tests on the card)
+        if (!opt.gpu) {
+            std::cerr << "[ERROR] --pm1 runs on the card: add --gpu or --gpu-only\n";
+            return false;
+        }
+#endif
+    }
     if (!expr.empty()) {
         uint64_t k = 0;
         unsigned n = 0;
@@ -426,6 +451,12 @@ static int run_proth(const ProthOptions& opt) {
 #else
     std::cout << "\n  ProthLogic 5.8 & GPUsieve" << std::endl;
 #endif
+    // P-1 alone (factor mode): its own header, the bench lines of the card only with --detail
+    const bool factor_mode = opt.pm1_only && opt.pm1_b1;
+    if (factor_mode) {
+        std::cout << "  FACTOR MODE on GPU" << std::endl;
+        gpu_set_quiet_bench(!opt.detail);
+    }
 
     // OUTPUT MODE
     if (!opt.file_pairs.empty()) {
@@ -450,7 +481,18 @@ static int run_proth(const ProthOptions& opt) {
             std::cout << " (Loaded from file: " << opt.in_file << ")" << std::endl;
         }
     }
-    if (opt.gpu_only) {
+    if (opt.pm1_b1) {
+        pm1_set_bounds(opt.pm1_b1, opt.pm1_b2);
+        pm1_set_only(opt.pm1_only);
+        if (opt.pm1_only)
+            std::cout << "  P-1: B1=" << pm1_b1() << ", B2=" << pm1_b2()
+                      << " (factors -> composite.txt, the rest -> pm1_done.txt)" << std::endl;
+        else
+            std::cout << "  P-1 before every test on the card: B1=" << pm1_b1() << ", B2=" << pm1_b2() << std::endl;
+    }
+    if (factor_mode)
+        std::cout << std::endl;   // (P-1 runs on the card only: no "GPU only" line)
+    else if (opt.gpu_only) {
         std::cout << "  GPU only (no CPU workers)\n" << std::endl;
         if (opt.workers > 0 || opt.threads > 1) std::cout << "[INFO] --gpu-only: --workers / --threads are ignored\n";
     }
@@ -461,8 +503,21 @@ static int run_proth(const ProthOptions& opt) {
     std::vector<Task> tasks;
     std::string depth;   // sieve depth: from the header of the input file, or the --pmax of a sieve run here (ABC output)
     if (!opt.file_pairs.empty()) {
-        // --in-file alone with several k and several N: every line is its own test, in the file order (no sieve)
+        // --in-file alone with several k and several N: every line is its own test, in the file order
+        // (sieved first, all N in one pass, with --sparse-sieve / --pstart / --sieve-only)
         std::vector<std::pair<uint64_t, unsigned>> pairs = opt.file_pairs;
+        if (opt.multi_sieve) {
+            auto t_sieve_0 = std::chrono::high_resolution_clock::now();
+            pairs = execute_sparse_multi_streaming_sieve(pairs, opt.pstart, opt.pmax);
+            auto t_sieve_1 = std::chrono::high_resolution_clock::now();
+            std::cout << "[DONE] Sparse Sieve time: " << std::chrono::duration<double>(t_sieve_1 - t_sieve_0).count() << " s\n";
+            depth = depth_str(opt.pmax);
+            if (!opt.out_sieve.empty() && !pairs.empty()) write_abc_list(opt.out_sieve, pairs, depth);
+            if (opt.sieve_only) {
+                std::cout << "[INFO] The --sieve-only flag is active. Stopping before the primality test.\n";
+                return 0;
+            }
+        }
         drop_already_tested(pairs, [](const std::pair<uint64_t, unsigned>& p) { return kn_key(p.first, p.second); });
         for (const auto& p : pairs) {
             Task t;
@@ -497,7 +552,8 @@ static int run_proth(const ProthOptions& opt) {
 
             if (!opt.in_file.empty() && !(opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only)) {
                 // as in the fixed-N mode: a file of survivors is tested directly (a deeper sieve: --pstart / --sieve-only)
-                std::cout << "[INFO] Bypassing GPU sieve. Directly loading candidates for primality test.\n";
+                if (!opt.pm1_only || opt.detail)   // (P-1 alone: the list goes to P-1, not to a test)
+                    std::cout << "[INFO] Bypassing GPU sieve. Directly loading candidates for primality test.\n";
                 for (uint32_t n_val : loaded_ns)
                     if (n_val >= opt.n_start && n_val <= opt.n_end) final_survivors_n.push_back(n_val);
                 drop_already_tested(final_survivors_n, [&](uint32_t n_val) { return kn_key(opt.k_start, n_val); });
@@ -550,7 +606,8 @@ static int run_proth(const ProthOptions& opt) {
                 std::cout << "[DONE] Sparse Sieve time: " << std::chrono::duration<double>(t_sieve_1 - t_sieve_0).count() << " s\n";
             }
             else {
-                std::cout << "[INFO] Bypassing GPU sieve. Directly loading candidates for primality test.\n";
+                if (!opt.pm1_only || opt.detail)   // (P-1 alone: the list goes to P-1, not to a test)
+                    std::cout << "[INFO] Bypassing GPU sieve. Directly loading candidates for primality test.\n";
                 final_survivors = loaded_ks;
                 drop_already_tested(final_survivors, [&](uint64_t k) { return kn_key(k, opt.n_pow2); });
             }
@@ -639,6 +696,11 @@ static int run_proth(const ProthOptions& opt) {
     g_batch_total_iters = 0;
     g_batch_full_iters = 0;
     auto add_cand = [&](uint64_t k, unsigned n) {
+        if (factor_mode) {   // P-1 alone: its work units (pm1_units), none for a candidate already done with these bounds
+            if (!pm1_done_before(k, n)) g_batch_total_iters += pm1_units();
+            g_batch_full_iters += pm1_units();
+            return;
+        }
         const unsigned long long it = n > 0 ? n - 1 : 0;
         const unsigned long long ck = checkpoint_iteration("check_k" + std::to_string(k) + "_n" + std::to_string(n) + ".bin");
         g_batch_total_iters += (ck < it) ? it - ck : it;
@@ -651,8 +713,8 @@ static int run_proth(const ProthOptions& opt) {
     g_batch_agg = g_progress && (opt.gpu_only ? gpu_at_once : at_once + (opt.gpu ? 1 : 0)) > 1 && total_cands > 1;
     batch_progress_start();   // also one at a time: elapsed / total ETA on the live line
     if (opt.gpu_only)
-        std::cout << "\n  Starting Proth Test: " << total_cands << " candidate(s), " << gpu_at_once << " at once on the GPU"
-                  << std::endl;
+        std::cout << "\n  Starting " << (factor_mode ? "P-1" : "Proth Test") << ": " << total_cands << " candidate(s), "
+                  << gpu_at_once << " at once on the GPU" << std::endl;
     else
         std::cout << "\n  Starting Proth Test: " << total_cands << " candidate(s) in " << tasks.size()
                   << " task(s), " << at_once << " at once x " << threads_per_task << " thread(s)" << (opt.gpu ? " + GPU" : "")
@@ -736,7 +798,9 @@ int main(int argc, char** argv) {
                   << "       [--tune-all]  as --tune, also the splits that leave cores free (e.g. 10 x 1, 2 x 4)\n"
                   << "       [--pin]       pin each worker and its threads to their CPUs (one CCD per worker when it fits)\n"
                   << "       [--gpu]       the NVIDIA card tests candidates too (one more worker on the same queue)\n"
-                  << "       [--gpu-only]  only the card tests (no CPU workers; e.g. taskset -c 11,23 next to CPU tests)\n";
+                  << "       [--gpu-only]  only the card tests (no CPU workers; e.g. taskset -c 11,23 next to CPU tests)\n"
+                  << "       [--pm1 B1 [--pm1-b2 B2]]  P-1 factoring on the card before each test (e.g. --pm1 1e6; B2 = 30 x B1)\n"
+                  << "       [--pm1-only]  with --pm1: only P-1 (factors), no Proth tests\n";
 #ifdef LOTR_GPU_ONLY
         std::cout << "  GPU-only build (./build.sh gpu): the card sieves and tests (always --gpu-only), no --tune\n";
 #endif

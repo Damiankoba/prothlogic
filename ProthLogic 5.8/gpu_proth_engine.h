@@ -37,3 +37,24 @@ void gpu_mul(GpuEngine* g, int dst, int a, int b);         // dst = -k*a*b mod N
 void gpu_sync(GpuEngine* g);                               // waits for the queued work (the thread sleeps, no spinning)
 void gpu_pace(GpuEngine* g);                               // waits for the work queued up to the previous gpu_pace (one batch stays queued)
 void gpu_poke(GpuEngine* g, int slot);                     // test: corrupts one digit (Gerbicz-Li injection)
+
+// Stored transforms (P-1, pm1.cpp): T buffers hold the forward transform of a value, so a product with a fixed factor
+// transforms only the other one (~1 squaring instead of ~1.7 for gpu_mul). Values in the scaled form as the slots.
+size_t gpu_tbuf_bytes(const GpuEngine* g);                 // bytes of one T buffer
+int gpu_tbuf_alloc(GpuEngine* g, int count);               // count buffers (the old ones freed); fewer when the card is full: returns how many
+void gpu_tbuf_free(GpuEngine* g);
+void gpu_set_quiet_bench(bool quiet);                      // the bench lines (L2 order, WIDE 7, quick test) off
+// a plan by the statistical bound (WIDE 6, or the mixed length when the worst case does not fit): the GEC is its guard
+bool gpu_statistical(const GpuEngine* g);
+// on: gpu_create of this thread plans by the worst case only (the rebuild after two failed checks in a row)
+void gpu_set_strict(bool on);
+int gpu_tbuf_grow(GpuEngine* g, int count);                // up to count buffers in all (the held ones kept); returns how many
+int gpu_tbuf_count(const GpuEngine* g);                    // buffers held now
+void gpu_tbuf_trim(GpuEngine* g, int count);               // keeps the first count buffers, frees the rest
+size_t gpu_free_bytes(GpuEngine* g);                       // free memory of the engine's card now
+void gpu_fwd(GpuEngine* g, int tb, int slot);              // T[tb] = the transform of the slot
+void gpu_mul_t(GpuEngine* g, int dst, int x, int tb);      // dst = -k*x*T[tb] mod N (dst may be x)
+// dst = -k*x*(T[tg] - T[tb]) mod N: the difference is taken on the transforms (linear), so its digits are up to twice
+// the normal bound - one bit more than the worst case of the plan, far inside the typical size (P-1 only: an error
+// there can only lose a factor, a reported factor is always checked by division)
+void gpu_mul_td(GpuEngine* g, int dst, int x, int tg, int tb);

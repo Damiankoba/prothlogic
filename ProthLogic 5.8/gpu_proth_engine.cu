@@ -266,6 +266,12 @@ __global__ void k_pmul(uint32_t* a, const uint32_t* b, int lgL, int np) {
     const int c = (int)(t >> lgL);
     a[t] = mmul(a[t], b[t], c_pr[c].p, c_pr[c].pinv);
 }
+__global__ void k_pmuld(uint32_t* a, const uint32_t* x, const uint32_t* y, int lgL, int np) {   // a * (x - y) / R (P-1)
+    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (t >= ((size_t)np << lgL)) return;
+    const int c = (int)(t >> lgL);
+    a[t] = mmul(a[t], msub(x[t], y[t], c_pr[c].p), c_pr[c].p, c_pr[c].pinv);
+}
 
 // 1. digits (first L/2) -> residues of every prime. d mod p without a 64-bit division (slow on the card):
 // |d| = xh*2^32 + xl, R*|d| = xl*R + xh*R^2 = mmul(xl, R^2) + mmul(xh, R^3), then one mmul by 1 divides by R
@@ -796,6 +802,7 @@ struct GpuEngine {
     int64_t* slot[GPU_SLOTS] = {};
     cudaGraphExec_t gexec[GPU_SLOTS] = {};   // GRAPH_SQ squarings of the slot (captured at the first use)
     int64_t* host = nullptr;                 // pinned staging buffer, L digits
+    std::vector<void*> tbuf;                 // stored transforms (gpu_tbuf_alloc, P-1): np x L x 4 B each
     mpz_t N;
     // LOTR_GPU_PROFILE=1: events between the stages of every squaring (no graphs, a sync per squaring), a line of
     // averages every 10000 squarings
@@ -805,7 +812,14 @@ struct GpuEngine {
     unsigned long long pcount = 0;
 };
 
+// the bench lines (L2 order, WIDE 7, quick test of candidates at once) off: gpu_set_quiet_bench (P-1 alone without --detail)
+static bool g_quiet_bench = false;
+void gpu_set_quiet_bench(bool quiet) { g_quiet_bench = quiet; }
+
 #include "gpu_hybrid.cuh"
+
+void gpu_set_strict(bool on) { g_hyb_strict = on; }
+bool gpu_statistical(const GpuEngine* g) { return g && g->hy && (g->hy->wide == 6 || g->hy->stat); }
 
 namespace {
 
@@ -932,6 +946,8 @@ void release(GpuEngine* g) {   // no throwing: also the cleanup after an error
     cudaSetDevice(g->device);
     if (g->st) cudaStreamSynchronize(g->st);
     if (g->hy) hyb_free(g);
+    for (void* p : g->tbuf) cudaFree(p);
+    g->tbuf.clear();
     for (int s = 0; s < GPU_SLOTS; ++s) {
         if (g->gexec[s]) cudaGraphExecDestroy(g->gexec[s]);
         if (g->slot[s]) cudaFree(g->slot[s]);
@@ -1263,6 +1279,78 @@ void gpu_mul(GpuEngine* g, int dst, int x, int y) {
 
 void gpu_poke(GpuEngine* g, int slot) { k_poke<<<1, 1, 0, g->st>>>(g->slot[slot]); }
 
+// ---- stored transforms (P-1): the forward transform of a slot, as hyb_mul / gpu_mul prepare their operands
+size_t gpu_tbuf_bytes(const GpuEngine* g) {
+    return g->hy ? sizeof(uint2) * g->hy->M * (size_t)g->hy->np : sizeof(uint32_t) * g->L * (size_t)g->pl.np;
+}
+void gpu_tbuf_free(GpuEngine* g) {
+    if (g->tbuf.empty()) return;
+    gpu_sync(g);
+    for (void* p : g->tbuf) CK(cudaFree(p));
+    g->tbuf.clear();
+}
+int gpu_tbuf_count(const GpuEngine* g) { return (int)g->tbuf.size(); }
+void gpu_tbuf_trim(GpuEngine* g, int count) {
+    if (count < 0) count = 0;
+    if ((int)g->tbuf.size() <= count) return;
+    gpu_sync(g);
+    for (size_t i = (size_t)count; i < g->tbuf.size(); ++i) CK(cudaFree(g->tbuf[i]));
+    g->tbuf.resize((size_t)count);
+}
+size_t gpu_free_bytes(GpuEngine* g) {
+    CK(cudaSetDevice(g->device));
+    size_t fr = 0, tot = 0;
+    CK(cudaMemGetInfo(&fr, &tot));
+    return fr;
+}
+// stops early (no throw) when the card has less than the buffer + 256 MB free: the caller gets fewer buffers
+int gpu_tbuf_alloc(GpuEngine* g, int count) {
+    gpu_tbuf_free(g);
+    return gpu_tbuf_grow(g, count);
+}
+// up to count buffers in all, the ones held kept (the same early stop)
+int gpu_tbuf_grow(GpuEngine* g, int count) {
+    CK(cudaSetDevice(g->device));
+    const size_t bytes = gpu_tbuf_bytes(g), reserve = (size_t)256 << 20;
+    for (int i = (int)g->tbuf.size(); i < count; ++i) {
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        if (fr < bytes + reserve) break;
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            cudaGetLastError();   // (clears the out-of-memory error)
+            break;
+        }
+        g->tbuf.push_back(p);
+    }
+    return (int)g->tbuf.size();
+}
+void gpu_fwd(GpuEngine* g, int tb, int slot) {
+    if (g->hy) { hyb_fwdT(g, (uint2*)g->tbuf.at(tb), slot); return; }
+    uint32_t* t = (uint32_t*)g->tbuf.at(tb);
+    fwd_outer(g, g->slot[slot], t);
+    block<1>(g, t);
+}
+void gpu_mul_t(GpuEngine* g, int dst, int x, int tb) {
+    if (g->hy) { hyb_mul_t(g, dst, x, (const uint2*)g->tbuf.at(tb)); return; }
+    fwd_outer(g, g->slot[x], g->a);
+    block<1>(g, g->a);
+    k_pmul<<<grid(g->L * g->pl.np), 256, 0, g->st>>>(g->a, (const uint32_t*)g->tbuf.at(tb), g->pl.lgL, g->pl.np);
+    block<2>(g, g->a);
+    inv_outer(g, g->a);
+    finish(g, g->slot[dst]);
+}
+void gpu_mul_td(GpuEngine* g, int dst, int x, int tg, int tb) {
+    if (g->hy) { hyb_mul_td(g, dst, x, (const uint2*)g->tbuf.at(tg), (const uint2*)g->tbuf.at(tb)); return; }
+    fwd_outer(g, g->slot[x], g->a);
+    block<1>(g, g->a);
+    k_pmuld<<<grid(g->L * g->pl.np), 256, 0, g->st>>>(g->a, (const uint32_t*)g->tbuf.at(tg), (const uint32_t*)g->tbuf.at(tb),
+                                                      g->pl.lgL, g->pl.np);
+    block<2>(g, g->a);
+    inv_outer(g, g->a);
+    finish(g, g->slot[dst]);
+}
+
 // How many candidates at once, measured (the rule gpu_streams is only a guess on cards other than the one it was
 // measured on). A quick test before a batch: s = 1, 2, ... engines of this n, k square side by side, each on its own
 // thread and stream as the workers do, ~0.4 s per step; the squarings per second of all of them are compared. A new best
@@ -1342,7 +1430,7 @@ int gpu_streams_auto(unsigned n, uint64_t k, size_t cands) {
     for (GpuEngine* g : eng) gpu_destroy(g);
     mpz_clear(v);
     const int res = best > 0 ? best : rule;
-    if (best > 0) {
+    if (best > 0 && !g_quiet_bench) {
         std::string line;
         char buf[48];
         for (size_t s = 1; s < rate.size(); ++s) {

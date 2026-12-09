@@ -3,6 +3,7 @@
 
 #pragma once
 #include <vector>
+#include <utility>
 #include <cstdint>
 
 
@@ -16,6 +17,13 @@ std::vector<uint64_t> execute_full_streaming_sieve(
 std::vector<uint64_t> execute_sparse_streaming_sieve(
     const std::vector<uint64_t>& input_ks,
     unsigned n_pow2,
+    uint64_t pstart,
+    uint64_t pmax
+);
+
+// (k, n) pairs with several k and several n (e.g. several groups of one n each): the survivors in the input order
+std::vector<std::pair<uint64_t, unsigned>> execute_sparse_multi_streaming_sieve(
+    const std::vector<std::pair<uint64_t, unsigned>>& pairs,
     uint64_t pstart,
     uint64_t pmax
 );
