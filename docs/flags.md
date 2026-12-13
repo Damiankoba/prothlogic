@@ -32,6 +32,8 @@ The older form `--k-start A --k-end B` / `--n-start A --n-end B` still works.
 | Option | Meaning |
 |---|---|
 | `--pmax P` | sieve depth: primes up to P are tried (default 5e10; `1e12` style is accepted) |
+| `--pmax auto` | the GPU sieve stops by itself where removing one more candidate costs more than one test (the test is timed on the card at the n two thirds into the range); a file starts from its `Sieved to` depth |
+| `--test-secs S` | with `--pmax auto`: the time of one test in seconds, instead of timing it on the card (e.g. for tests on the CPU or another machine) |
 | `--pstart P` | start at P instead of the beginning: sieves an existing file deeper |
 | `--sieve-only` | sieve and stop, test nothing |
 | `--out-sieve file.txt` | write the survivors to this file (ABC format with `// Sieved to P`) |
@@ -85,6 +87,9 @@ when the same run is started again. Checkpoints `check_k*_n*.bin` move freely be
 
 # sieve a range of k for one n
 ./prothlogic --n 3321928 --k 1-1000000 --pmax 1e12 --sieve-only --out-sieve list.txt
+
+# sieve as deep as it pays off (the card times one test first), save the survivors
+./prothlogic --k 43 --n 5000000-20000000 --pmax auto --sieve-only --out-sieve sieve_auto.txt
 
 # P-1 on the whole list first, the survivors are tested later
 ./prothlogic --in-file sieve.txt --pm1 1e6 --pm1-only

@@ -231,6 +231,12 @@ instead of about 80 bits at 2²², so about 12.5% less data per squaring. The pr
 c·7·2¹⁹ − 1, so that 7 divides p + 1 and GF(p²) has the roots of unity of order 7·2ᵉ; the block pass then has a
 radix-7 step (blocks of 3584 values).
 
+The same idea works at a small size: around n = 5 million the plan can use 7·2¹³ digits (7·2¹² complex values)
+of about 88 bits instead of 2¹⁶ digits of about 77 bits, again with 7 primes, so again 12.5% less data. Here the
+whole transform is one radix-8 pass over 8 rows of 3584 values (the digits are packed in the same pass), then
+the same radix-7 block pass. This size is taken only when the worst-case bound holds. Measured on an RTX 5080
+with 5 candidates at once: a test of k·2⁵⁰⁰⁰⁰⁰⁰ + 1 takes about 10% less time, with the same RES64.
+
 For some k the worst-case bound does not fit at this length, while the bound for the typical size of the
 coefficients still has a margin of 4 bits. Such a plan is marked *statistical*: the Gerbicz–Li check guards it, and
 two failed checks in a row rebuild the engine with a worst-case plan. `LOTR_GPU_MIX=0` turns the mixed length off.
@@ -303,7 +309,19 @@ residue filter alone. The primes are grouped by M, and each group gets its own l
 `LOTR_NSIEVE_QR=1` uses only the quadratic residue filter, `LOTR_NSIEVE_QR=0` no filter (for comparisons);
 the list of survivors is the same in all three cases.
 
-The primes themselves are produced on the card with a segmented sieve of Eratosthenes.
+The primes themselves are produced on the card with a segmented sieve of Eratosthenes. The work in a window is
+spread evenly over the threads: the primes 3 to 31 by a wheel (each 64-bit word starts as the mask of the numbers
+without these factors, no loop per prime), the primes up to 8191 by one warp per prime (the lanes mark multiples
+32·p apart), the rest by one thread per prime. The primes are then read out with one thread per 32-bit word and
+one atomic addition per warp. Together with the next point this made a list sieve about 2.8 times faster (RTX
+5080, a list of 1171 candidates of ~41 million digits sieved at 10¹⁵).
+
+**Fewer primes for the windows.** In the sieves that check each number directly (lists, and a range of k for
+one n), the windows are sieved only by the primes up to 3·10⁵. The numbers checked are then the primes and
+some composites q without a small factor. That changes nothing in the result: a prime factor of such a q is
+either below the start of the sieve or in the range, where it is checked itself, and q dividing a candidate is
+a true factor anyway. The window generation becomes cheaper (the same list: 88.9 s with all primes, 76.2 s with the primes up to 3·10⁵).
+The baby-step giant-step sieve over n still uses only primes, as its filters need the order of 2 mod p.
 
 ### The CPU sieve
 

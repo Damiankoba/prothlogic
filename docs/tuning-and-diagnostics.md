@@ -71,7 +71,7 @@ a small number on a large transform must give the same RES64 as on its normal on
 | `LOTR_GPU_WIDE=0` / `6` / `7` | automatic | wide digits: never / with 6 primes / with 7 primes |
 | `LOTR_GPU_WIDEBENCH=0` | on | do not compare the normal plan with the 7-prime wide plan; take the normal one |
 | `LOTR_GPU_TAKEOVER=0` | on | with `--gpu`: the card does not take over long tests from the CPU |
-| `LOTR_GPU_MIX=0` | on | no mixed length 7·2ᵖ: the wide plans only at powers of two |
+| `LOTR_GPU_MIX=0` | on | no mixed length 7·2ᵖ (7·2¹⁹ and 7·2¹³): the wide plans only at powers of two |
 
 **What the GPU engines are.**
 The *classic* engine uses a zero-padded integer transform.
@@ -80,8 +80,8 @@ The *hybrid* engine needs no zero padding, so its transform is half as long; it 
 This moves less data and is faster for large numbers. The "7" plan proves the bound for the worst case; it
 uses 7 primes, or 5 or 6 when fewer are enough for that n and k (the cheapest is taken, `LOTR_GPU_WNP` forces
 a count). The "6" plan holds for typical values, and the error check stands guard. For the largest numbers the
-"7" plan can also use the mixed length 7·2¹⁹ (about 12.5% less data, see
-[Architecture](architecture.md#mixed-length)).
+"7" plan can also use the mixed length 7·2¹⁹, and around n = 5 million the mixed length 7·2¹³ (about 12.5% less
+data in both cases, see [Architecture](architecture.md#mixed-length)).
 
 **What ProthLogic does by itself.** For a large number it times the normal plan against the 7-prime
 wide plan, checks that both give the same value, and keeps the faster one. You see a line like:
@@ -252,3 +252,5 @@ and all of them give the same results, only at a different speed.
 | `LOTR_NSIEVE_BSGS=0/1/2` | 3 | fixed-k sieve method: 0 simple walk, 1–3 baby-step giant-step versions |
 | `LOTR_NSIEVE_MB=8..11` | automatic | baby-step table size 2^MB |
 | `LOTR_NSIEVE_QR=0` / `1` | power residue filter | fixed-k sieve: `0` without a filter, `1` only the quadratic residue filter (as in the first 5.8 release); the same result in all cases |
+| `LOTR_SIEVE_PLIM=B` | 3e5 | list sieves and the sieve of a range of k: the windows are sieved by the primes up to B only (`0`: all primes up to √Pmax); the same result for every B |
+| `LOTR_SIEVE_OLDGEN=1` | off | the window generation and the prime extraction of the first version (a thread per prime, a thread per bit), for comparisons; the same result |

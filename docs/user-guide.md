@@ -144,6 +144,8 @@ sieve depth `--pmax`. Removed candidates are certainly composite, so they never 
 | Option | Meaning |
 |---|---|
 | `--pmax P` | sieve depth: primes up to P are tried (default 50,000,000,000) |
+| `--pmax auto` | the sieve finds the depth by itself (see "How deep to sieve" below) |
+| `--test-secs S` | with `--pmax auto`: the time of one test, if it should not be timed on the card |
 | `--pstart P` | start at P instead of the beginning: sieves an existing file deeper |
 | `--sieve-only` | sieve and stop, test nothing |
 | `--out-sieve file.txt` | write the surviving candidates to this file (ABC format, with `// Sieved to P`) |
@@ -185,8 +187,39 @@ keeps its speed, and the sieve resumes from its checkpoint (`cpusieve_*.ck`) whe
 ### How deep to sieve
 
 Sieve deeper while the sieve removes candidates faster than the tests would finish them.
-A simple rule: run the sieve for a while and look at how many candidates it removes per hour.
-If that is more than the number of candidates you can test per hour, keep sieving.
+`--pmax auto` does this for you on the card:
+
+1. It times one test on the card, at the n two thirds into the range (for a list: between its smallest and
+   largest n, with its largest k), the way a batch would run it. `--test-secs S` gives that time instead.
+2. It sieves in steps (to 10^9, then further) and after each step estimates how long removing one more
+   candidate takes now: from the candidates left and the measured speed (the share of candidates without a
+   factor below P falls as 1 / ln P), not from the few removals it happened to count.
+3. It stops when one removal costs more than one test, and writes that depth into the `Sieved to` line.
+
+Each step prints one line: the depth, the candidates left, the cost of one removal now against one test, the
+estimated break-even depth and how much sieving that still is. A very long sieve shows up within minutes:
+
+```text
+[AUTO] One test of 2000001*2^5000000+1 on the card (in a batch): 61.3 s
+[AUTO] P = 1e9: 53935 left (-941066 in 23.3 ms), measuring step; next 4e9
+[AUTO] P = 4e9: 50520 left (-3415 in 23.7 ms); a removal ~0.0135 ms vs a test 61.3 s; break-even ~1.09e+16 in ~13.9 h; next 3.2e10
+...
+[AUTO] P = 8.8e15: 30504 left (-218 in 3.1 h); a removal ~61.8 s vs a test 61.3 s: stop, removing a candidate costs more than testing it
+```
+
+No step takes more than about 3 hours, and with `--out-sieve` the list is saved after every step. If the run
+is cut off (for example the server restarts), start it again with `--in-file` of that file: its `Sieved to`
+line is where `--pmax auto` goes on.
+
+The result is the same list as a plain `--pmax` run to that depth, in the same time. Run it with the card free:
+a test timed while the card is busy comes out too slow, and the sieve would go too deep.
+
+```bash
+./prothlogic --n 3321928 --k 1-1000000 --pmax auto --sieve-only --out-sieve n3321928_auto.txt
+```
+
+Without the card, the same rule by hand: run the sieve for a while and look at how many candidates it removes
+per hour. If that is more than the number of candidates you can test per hour, keep sieving.
 
 ### P-1 factoring
 
