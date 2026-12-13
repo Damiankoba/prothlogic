@@ -274,6 +274,17 @@ __device__ __forceinline__ uint32_t hredc2(longlong2 v, uint32_t p, uint32_t pv,
 // ---- kernels; array c of np: a[c*M + j] (complex), the tables of prime c at c * (their size)
 struct HPK { const uint32_t *tl, *th, *thm; const uint2 *pkh, *pkl; uint64_t ndm; const uint2 *wa, *wb; };   // pack tables, ndm = (n+d) mod L; wa, wb: the full weights (or null)
 struct HUK { uint64_t ndm; const uint2 *ub, *uq, *ucb; int lgq; const uint4* uf; uint64_t d1 = 0; };   // unpack tables; d1 = (M ndm) mod L (the mixed length)
+// the pack by the full weights (pk.wa, pk.wb): d_j / R * pwa + d_(j+M) / R * pwb; M the real length (also mixed)
+template <bool WIDE = false> __device__ __forceinline__ uint2 hpackw(const int64_t* d, size_t j, unsigned c, const HP* hp,
+                                                                     size_t M, const HPK& pk) {
+    const uint32_t p = hp->p[c], pv = hp->pv[c];
+    const longlong2* dw = reinterpret_cast<const longlong2*>(d);
+    const uint32_t c32 = mmul(hp->r2[c], 1, p, pv);
+    const uint2 A = pk.wa[c * M + j], B = pk.wb[c * M + j];
+    const uint32_t y0 = WIDE ? hredc2(dw[j], p, pv, hp->c52[c], hp->c84[c]) : hredc(d[j], p, pv, c32);
+    const uint32_t y1 = WIDE ? hredc2(dw[j + M], p, pv, hp->c52[c], hp->c84[c]) : hredc(d[j + M], p, pv, c32);
+    return make_uint2(hdot(y0, A.x, y1, B.x, p, pv), hdot(y0, A.y, y1, B.y, p, pv));
+}
 // digits -> the weighted, twisted residue z_j of prime c (z_j above). WIDE: the digits 16 B (longlong2),
 // d / R by hredc2, d R = (d / R) R^3 / R
 template <bool WIDE = false> __device__ __forceinline__ uint2 hpackel(const int64_t* d, size_t j, unsigned c, const HP* hp,
@@ -281,13 +292,7 @@ template <bool WIDE = false> __device__ __forceinline__ uint2 hpackel(const int6
     const size_t L = (size_t)1 << lgL, M = L >> 1, LH = L >> 11, MH = M >> 11;
     const uint32_t p = hp->p[c], pv = hp->pv[c], r2 = hp->r2[c], r3 = hp->r3[c];
     const longlong2* dw = reinterpret_cast<const longlong2*>(d);
-    if (pk.wa) {   // the full weights: d_j / R * pwa + d_(j+M) / R * pwb
-        const uint32_t c32 = mmul(r2, 1, p, pv);
-        const uint2 A = pk.wa[c * M + j], B = pk.wb[c * M + j];
-        const uint32_t y0 = WIDE ? hredc2(dw[j], p, pv, hp->c52[c], hp->c84[c]) : hredc(d[j], p, pv, c32);
-        const uint32_t y1 = WIDE ? hredc2(dw[j + M], p, pv, hp->c52[c], hp->c84[c]) : hredc(d[j + M], p, pv, c32);
-        return make_uint2(hdot(y0, A.x, y1, B.x, p, pv), hdot(y0, A.y, y1, B.y, p, pv));
-    }
+    if (pk.wa) return hpackw<WIDE>(d, j, c, hp, M, pk);   // the full weights
     const size_t s0 = (L - ((j * pk.ndm) & (L - 1))) & (L - 1), s1 = (L - (((j + M) * pk.ndm) & (L - 1))) & (L - 1);
     const uint32_t* TL = pk.tl + c * 2048;
     // (d R) * (tau^s plain: th without R, tl x R) = d tau^s
@@ -397,6 +402,42 @@ __global__ void k_hdit8(uint2* a, const uint2* itw, int lgM, int lgq, int np, co
     cdit8w(v, w, p, pv);
 #pragma unroll
     for (int i = 0; i < 8; ++i) x[i * q] = v[i];
+}
+// The small mixed length 7 * 2^12 complex (n ~5M: 7 * 2^13 digits of ~88 bits instead of 2^16 of ~77 bits, 7 primes
+// both, 12.5% less data): k_hblock7 takes the 8 blocks of 3584 values of a prime as at 7 * 2^18, and the 3 levels above
+// it (hh = 4q, 2q, q, q = 3584 = M / 8) are one radix-8 pass over 8 rows (no column pass). The twiddles as the column
+// levels of 7 * 2^18: tw[hh + j] = w_2hh^j (ctw8: T[4q + j] and the constants T[3], T[5..7]). The pack only from the full
+// weight tables (np M <= 2^20 here): hpackw, the values of hpackel.
+template <bool WIDE = false> __global__ void k_hdif8m(uint2* a, const uint2* tw, unsigned q, int np, const HP* hp,
+                                                      const int64_t* d, HPK pk) {
+    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (t >= (size_t)q * np) return;
+    const unsigned c = (unsigned)(t / q), j = (unsigned)(t % q);
+    const size_t M = (size_t)8 * q;
+    const uint32_t p = hp->p[c], pv = hp->pv[c];
+    uint2* x = a + c * M + j;
+    uint2 v[8], w[7];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = hpackw<WIDE>(d, j + (size_t)i * q, c, hp, M, pk);
+    ctw8(w, tw + c * M, q, j, p, pv);
+    cdif8w(v, w, p, pv);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[(size_t)i * q] = v[i];
+}
+__global__ void k_hdit8m(uint2* a, const uint2* itw, unsigned q, int np, const HP* hp) {
+    const size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (t >= (size_t)q * np) return;
+    const unsigned c = (unsigned)(t / q), j = (unsigned)(t % q);
+    const size_t M = (size_t)8 * q;
+    const uint32_t p = hp->p[c], pv = hp->pv[c];
+    uint2* x = a + c * M + j;
+    uint2 v[8], w[7];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = x[(size_t)i * q];
+    ctw8(w, itw + c * M, q, j, p, pv);
+    cdit8w(v, w, p, pv);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[(size_t)i * q] = v[i];
 }
 template <bool FIRST, bool WIDE = false> __global__ void k_hdif2(uint2* a, const uint2* tw, int lgM, int lgh, int np, const HP* hp,
                                               const int64_t* d, HPK pk) {
@@ -2072,8 +2113,9 @@ bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
     // when only the statistical bound of WIDE 6 fits (max |w| ~ 2^(d+2+2(B-1)+log2(L)/2+3), 4 bits of margin below P/2;
     // 100M: k = 681 is 0.4 bit short of the worst case, ~2.6 bits inside this bound) the plan is marked stat: the GEC
     // guards it, and two failed checks in a row go on with the worst-case plan (g_hyb_strict)
-    if (wide == 7 && hyb_mix()) {
-        const int lg = 19;
+    // The small mixed length 7 * 2^13 digits (7 * 2^12 complex: k_hdif8m + k_hblock7, no column pass; n ~5M: 88-bit digits
+    // x 7 primes, 12.5% less than 2^16 x 77 bit x 7): the same primes, only by the worst case (no statistical plan)
+    if (wide == 7 && hyb_mix()) for (const int lg : { 13, 19 }) {
         const uint64_t L = (uint64_t)7 << lg;
         const int Bm = (int)(nd / L), B = (int)((nd + L - 1) / L);
         if (!(Bm < 8 || B > 96 || d > Bm || d + B > 120 || d > 47)) {
@@ -2090,7 +2132,7 @@ bool hyb_plan_w(unsigned n, uint64_t k, HybEngine& h, int wide) {
                 if (Dt >= std::ldexp(1.0, 112)) continue;
                 const double wb = (d + 2) + std::log2((double)(L - 2) * D * D + 2 * D * Dt + Dt * Dt);
                 const bool wc = wb + 1 < sum - 0.01;
-                const bool st = !g_hyb_strict && (d + 2) + 2.0 * (B - 1) + 0.5 * std::log2((double)L) + 3 + 4 < sum - 1;
+                const bool st = lg == 19 && !g_hyb_strict && (d + 2) + 2.0 * (B - 1) + 0.5 * std::log2((double)L) + 3 + 4 < sum - 1;
                 const double cost = (double)np * L;
                 if ((wc || st) && cost < best) {
                     best = cost;
@@ -2158,7 +2200,8 @@ bool cls_w7_cand(unsigned n, uint64_t k, int lgL, int np, HybEngine& w, HybShape
     const char* wb = std::getenv("LOTR_GPU_WIDEBENCH");
     const char* hy = std::getenv("LOTR_GPU_HYB");
     if ((wb && *wb == '0') || (hy && *hy == '0') || std::getenv("LOTR_GPU_WIDE")) return false;
-    if (!hyb_plan_w(n, k, w, 7) || w.lgM < 14 || (size_t)w.np * w.M * 8 >= ((size_t)np << lgL) * 4) return false;
+    // (the real length M: 7 * 2^12 complex is past 2^14)
+    if (!hyb_plan_w(n, k, w, 7) || w.M < ((size_t)1 << 14) || (size_t)w.np * w.M * 8 >= ((size_t)np << lgL) * 4) return false;
     key = HybShape{ lgL, np, -1, (w.lgM + 64 * w.r7) * 16 + w.np };
     return true;
 }
@@ -2261,7 +2304,11 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
         {   // 512 rows + k_hblock16 for the wide digits at 2^21 (LOTR_GPU_COL9=0: 1024 rows + k_hblock11)
             const char* e9 = std::getenv("LOTR_GPU_COL9");
             h.lgR = (h.wide && h.lgM - 12 == HC9_LGR && !(e9 && e9[0] == '0')) ? HC9_LGR : HC_LGR;
-            if (h.r7) h.lgR = HC9_LGR;   // (the mixed length: always 512 rows + k_hblock7)
+            // (the mixed length: M / 3584 rows + k_hblock7 - 512 at 7 * 2^18 (the column pass), 8 at 7 * 2^12 (k_hdif8m))
+            if (h.r7) {
+                if (h.lgM != 18 && h.lgM != 12) throw std::runtime_error("hybrid: mixed length only 7 * 2^18 or 7 * 2^12 complex");
+                h.lgR = h.lgM - 9;
+            }
         }
         const size_t cq = M >> h.lgR;   // (UC: the columns of the column pass)
         std::vector<uint2> ucb(np * (M / cq)), ucq(np * cq);
@@ -2269,6 +2316,8 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
         std::vector<uint2> pwa(pkt ? np * M : 0), pwb(pkt ? np * M : 0);
         const bool upt = (size_t)np * M <= ((size_t)1 << 20);
         std::vector<uint4> uf(upt ? np * M : 0);
+        if (h.r7 && h.lgR != HC9_LGR && !(pkt && upt))   // (k_hdif8m packs and k_hcrtW unpacks from the full tables only)
+            throw std::runtime_error("hybrid: the small mixed length needs the full weight tables");
         for (int c = 0; c < np; ++c) {
             const uint64_t p = h.hp.p[c], R = (1ull << 32) % p;
             const int e = __builtin_ctzll(p + 1);
@@ -2308,7 +2357,7 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
                 for (size_t hh = 1; hh < M; hh <<= 1) fill(hh);
             else {   // k_hblock7: hh = 1 .. 256, the column levels hh = 3584 .. M/2, W^(j m) at 512 m + j; w7 = W^512
                 for (size_t hh = 1; hh < 512; hh <<= 1) fill(hh);
-                for (size_t hh = M >> HC9_LGR; hh < M; hh <<= 1) fill(hh);
+                for (size_t hh = 3584; hh < M; hh <<= 1) fill(hh);   // (M >> lgR: 512 or 8 rows)
                 const C2 W = c2pow(om, M / 3584, p), iW = c2pow(iom, M / 3584, p);
                 for (size_t m = 1; m < 7; ++m) {
                     const C2 Wm = c2pow(W, m, p), iWm = c2pow(iW, m, p);
@@ -2541,12 +2590,13 @@ GpuEngine* hyb_create_p(unsigned n, uint64_t k, int device, std::string& info, c
         release(g);
         throw;
     }
-    char buf[256];
+    char buf[384];   // (the longest combination of the parts: 311 B)
     std::snprintf(buf, sizeof(buf), "HYBRID NTT %s2^%d complex (%s2^%d digits) x %d primes, %d-bit digits, %d carry passes%s%s, %s block%s%s%s%s",
                   h.r7 ? "7*" : "", h.lgM, h.r7 ? "7*" : "", h.lgL, h.np, h.B, h.npass, h.col ? (h.lgR == HC9_LGR ? ", column pass 512 rows" : ", column pass") : "",
                   h.l2ord == 3 ? " (coli -> CRT through the L2 in chunks)" : h.l2ord == 2 ? " (L2 order by prime, 2 streams)"
                   : h.l2ord ? " (L2 order by prime)" : "",
                   h.lgR == HC9_LGR ? (h.wide == 7 && !h.stat ? "WIDE (worst case), radix-16" : "WIDE (statistical), radix-16")
+                  : h.r7 ? "WIDE (worst case), radix-8 pass + radix-7/8"
                   : h.wide == 7 ? "WIDE (worst case), radix-16/8" : h.wide == 6 ? "WIDE (statistical), radix-16/8" : "radix-16",
                   h.pwa ? ", pack table" : "", h.uf && !h.col ? ", unpack table" : "",
                   h.l2on ? ", L2 persisting" : h.crtf ? ", fractional CRT" : "",
@@ -2683,6 +2733,12 @@ template <bool WIDE> void hyb_fwd_t(GpuEngine* g, const int64_t* d, uint2* a) {
         hmark(g, 1);
         return;
     }
+    if (h.r7) {   // the small mixed length 7 * 2^12: the pack + the 3 levels above k_hblock7 in one radix-8 pass
+        const unsigned q = (unsigned)(M >> 3);
+        k_hdif8m<WIDE><<<grid((size_t)q * np), 256, 0, g->st>>>(a, h.tw, q, np, h.dhp, d, pk);
+        hmark(g, 1);
+        return;
+    }
     int s[16];
     const int ns = hyb_passes(lgM - (WIDE ? 11 : 12), s);
     if (ns == 0) k_hpack<WIDE><<<grid(M * np), 256, 0, g->st>>>(d, a, h.dhp, h.lgL, np, pk);
@@ -2725,6 +2781,11 @@ void hyb_inv(GpuEngine* g, uint2* a) {   // inverse levels of the outer passes, 
     const size_t M = h.M;
     if (h.col) {
         hcoli_l(g, a, np, 0, g->st);
+        return;
+    }
+    if (h.r7) {   // the small mixed length (k_hdif8m in reverse)
+        const unsigned q = (unsigned)(M >> 3);
+        k_hdit8m<<<grid((size_t)q * np), 256, 0, g->st>>>(a, h.itw, q, np, h.dhp);
         return;
     }
     const int lb = h.wide ? 11 : 12;   // the levels of the block
@@ -3526,6 +3587,7 @@ void hyb_bench(GpuEngine* g) {
         blk(k_hblock7<0, 256, 1>, 256); std::printf("  <- no arithmetic\n");
         blk(k_hblock7<0, 512, 0>, 512); std::printf("\n");
         blk(k_hblock7<0, 512, 1>, 512); std::printf("  <- no arithmetic\n");
+        if (!h.col) return;   // (7 * 2^12: k_hdif8m / k_hdit8m, no column pass to time below)
         // the column passes and the CRT: the kernel, the memory alone and the arithmetic alone (the budget of a fused
         // column pass: its memory overlaps, its arithmetic adds up)
         const int np = h.np;

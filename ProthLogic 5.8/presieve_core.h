@@ -6,6 +6,9 @@
 #include <utility>
 #include <cstdint>
 
+// --pmax auto: the sieve steps without their start / end / count lines (only the live progress line, cleared at the
+// end); the step line of sieve_auto_depth says the rest
+void presieve_set_quiet(bool quiet);
 
 std::vector<uint64_t> execute_full_streaming_sieve(
     uint64_t k_start,

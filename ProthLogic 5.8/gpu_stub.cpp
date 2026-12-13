@@ -19,6 +19,7 @@ bool gpu_probe(int, std::string& info) {
 }
 int gpu_streams(unsigned, uint64_t) { return 1; }
 int gpu_streams_auto(unsigned, uint64_t, size_t) { return 1; }
+double gpu_test_seconds(unsigned, uint64_t, size_t) { return 0.0; }
 GpuEngine* gpu_create(unsigned, uint64_t, int, std::string& info) { gpu_probe(0, info); return nullptr; }
 void gpu_destroy(GpuEngine*) {}
 void gpu_set(GpuEngine*, int, const mpz_t) { throw std::runtime_error("no GPU part"); }

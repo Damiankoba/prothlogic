@@ -1069,7 +1069,7 @@ bool gpu_probe(int device, std::string& info) {
 bool hyb_pick(unsigned n, uint64_t k, HybEngine& h) {
     const char* hyb = std::getenv("LOTR_GPU_HYB");
     if ((hyb && *hyb == '0') || !hyb_plan(n, k, h)) return false;
-    if (h.lgM >= 14 || (hyb && *hyb == '1')) return true;
+    if (h.M >= ((size_t)1 << 14) || (hyb && *hyb == '1')) return true;   // (the real length: also 7 * 2^12 complex)
     Plan pl;
     return !make_plan(n, k, pl);
 }
@@ -1387,6 +1387,7 @@ void gpu_tcomb(GpuEngine* g, int dst, int a, int sb, int b, int c, int sd, int d
 // needs +1 %; the test stops two steps after the last best, at 16 or at the number of candidates, or when the card has
 // less than a tenth of its memory free (the next engine might not fit) - the best s is taken. LOTR_GPU_STREAMS forces the
 // count without the test, LOTR_GPU_AUTOTUNE=0 keeps the rule. The result is kept per n, k (cli and dispatch both ask).
+static std::map<std::pair<unsigned, uint64_t>, double> g_streams_rate;   // squarings per second of the chosen count
 int gpu_streams_auto(unsigned n, uint64_t k, size_t cands) {
     const int rule = gpu_streams(n, k);
     if (cands <= 1 || std::getenv("LOTR_GPU_STREAMS")) return rule;
@@ -1472,5 +1473,46 @@ int gpu_streams_auto(unsigned n, uint64_t k, size_t cands) {
         std::fflush(stdout);
     }
     kept[key] = res;
+    if (best > 0) g_streams_rate[key] = rate[best];
     return res;
+}
+
+// Seconds of one test of k*2^n+1 in a batch on the card (--pmax auto): n - 1 squarings at the speed of all candidates
+// at once together (the quick test of gpu_streams_auto, so with s at once one test costs a share 1/s of the card);
+// without that test (cands <= 1, LOTR_GPU_STREAMS, LOTR_GPU_AUTOTUNE=0) one engine timed for ~1 s. 0: no plan / error.
+double gpu_test_seconds(unsigned n, uint64_t k, size_t cands) {
+    gpu_streams_auto(n, k, cands);
+    const auto it = g_streams_rate.find(std::make_pair(n, k));
+    double rate = it != g_streams_rate.end() ? it->second : 0.0;
+    if (rate <= 0) {
+        mpz_t v;
+        mpz_init_set_ui(v, 3);
+        GpuEngine* g = nullptr;
+        try {
+            std::string info;
+            g = gpu_create(n, k, 0, info);
+            if (g) {
+                gpu_set(g, GPU_X, v);
+                gpu_square(g, GPU_X, 2 * GRAPH_SQ);   // warm-up (the CUDA Graph)
+                gpu_sync(g);
+                unsigned per = 4 * GRAPH_SQ;
+                for (;;) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    gpu_square(g, GPU_X, per);
+                    gpu_sync(g);
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    rate = per / std::max(sec, 1e-9);
+                    if (sec >= 0.5 || per >= (1u << 24)) break;
+                    per *= 4;
+                }
+            }
+        }
+        catch (const std::exception& e) {
+            std::printf("[GPU] timing of one test failed (%s)\n", e.what());
+            rate = 0;
+        }
+        if (g) gpu_destroy(g);
+        mpz_clear(v);
+    }
+    return rate > 0 ? (double)(n - 1) / rate : 0.0;
 }

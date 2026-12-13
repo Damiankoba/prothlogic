@@ -23,6 +23,7 @@
 #include <chrono>
 #include <atomic>
 #include <map>
+#include <set>
 #include <utility>
 #include <immintrin.h>
 #include <sys/ioctl.h>
@@ -736,16 +737,18 @@ int execute_proth_test_gpu(uint64_t k, unsigned n, int device, int report_step) 
             std::cout << "  [GPU] " << k << "*2^" << n << "+1: " << info << " - not tested on the card" << std::endl;
             return -2;
         }
-        static std::string last_info;   // the plan once (and again when it changes)
+        // each plan once, when it is first used: several candidates at once on the card take different plans (e.g. WIDE 7
+        // x 7 and x 6, by the size of k and the primes k is a square modulo), and printing at every change gave a line per
+        // candidate. --detail prints the plan of every candidate.
+        static std::set<std::string> shown_plans;
         {
             std::lock_guard<std::mutex> lock(g_io_mutex);
-            if (info != last_info || g_detail) {
+            if (shown_plans.insert(info).second || g_detail) {
                 clear_live_line();
                 // batch mode: the plan without k and n - several candidates at once on the card (a batch may also have many n),
-                // so a single k above the batch line would be misleading. A candidate with another plan prints the new one.
+                // so a single k above the batch line would be misleading
                 if (g_batch_agg && !g_detail) std::cout << "  [GPU] plan: " << info << std::endl;
                 else std::cout << "  [GPU] " << k << "*2^" << n << "+1: " << info << std::endl;
-                last_info = info;
             }
         }
         // --pm1: P-1 first, on the same engine (pm1.cpp). Only before a test that is at most a quarter done: later the

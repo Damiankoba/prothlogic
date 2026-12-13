@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cmath>
 #include <unordered_set>
+#include <functional>
+#include <cstdio>
 #include <unistd.h>
 #include <sched.h>
 #include <omp.h>
@@ -124,12 +126,16 @@ static bool read_candidate_list(const std::string& filename, std::vector<std::pa
     return true;
 }
 
-// The sieve depth as it goes into an ABC header: 30000000000000 -> "3e13", 123456 -> "123456"
+// The sieve depth as it goes into an ABC header: 30000000000000 -> "3e13", 3800000000000 -> "3.8e12",
+// 123456 -> "123456" (--pstart reads all of these back)
 static std::string depth_str(uint64_t p) {
     int e = 0;
     uint64_t m = p;
     while (m != 0 && m % 10 == 0) { m /= 10; ++e; }
-    return (e >= 6) ? std::to_string(m) + "e" + std::to_string(e) : std::to_string(p);
+    if (e < 6) return std::to_string(p);
+    const std::string d = std::to_string(m);
+    if (d.size() == 1) return d + "e" + std::to_string(e);
+    return d.substr(0, 1) + "." + d.substr(1) + "e" + std::to_string(e + (int)d.size() - 1);
 }
 
 // Writes a sieve result in the ABC format: "ABC $a*2^$b+1 // Sieved to P", then "k n" per line. Only this general
@@ -147,6 +153,35 @@ static void write_abc_list(const std::string& filename, const std::vector<std::p
     outfile << "\n";
     for (const auto& p : kn) outfile << p.first << " " << p.second << "\n";
     std::cout << "[SIEVE] Saving " << kn.size() << " surviving candidates to file: " << filename << "\n";
+}
+
+// --pmax auto: the survivors after every step, so that a run cut off (a restart of the server) goes on from the last
+// step with --in-file of this file (its "Sieved to" is where --pmax auto starts). Written to a .tmp file first and
+// then renamed, so the list on disk is always whole.
+static void save_auto_step(const std::string& filename, const std::vector<std::pair<uint64_t, unsigned>>& kn, uint64_t p) {
+    if (filename.empty() || kn.empty()) return;
+    const std::string tmp = filename + ".tmp";
+    {
+        std::ofstream f(tmp);
+        f << "ABC $a*2^$b+1 // Sieved to " << depth_str(p) << "\n";
+        for (const auto& q : kn) f << q.first << " " << q.second << "\n";
+        f.flush();
+        if (!f) {
+            std::cerr << "[ERROR] Cannot write file: " << tmp << "\n";
+            return;
+        }
+    }
+    if (std::rename(tmp.c_str(), filename.c_str()) != 0) {
+        std::cerr << "[ERROR] Cannot rename " << tmp << " to " << filename << "\n";
+        return;
+    }
+    static bool said = false;   // (said once; the step lines of sieve_auto_depth follow the saves)
+    if (!said) {
+        said = true;
+        std::printf("[AUTO] The list is saved to %s after every step (after a stop: --in-file %s)\n", filename.c_str(),
+                    filename.c_str());
+        std::fflush(stdout);
+    }
 }
 
 static std::vector<uint64_t> load_survivors_from_file(const std::string& filename, unsigned expected_n, std::string* sieved_to) {
@@ -199,7 +234,10 @@ struct ProthOptions {
     uint64_t k_end = 0;
     uint64_t pstart = 0;
     uint64_t pmax = 50000000000;
-    int workers = 0;              // --workers W: candidates tested at once (0 = automatic, get_auto_workers)
+    bool pmax_auto = false;       // --pmax auto: the GPU sieve stops where a removed candidate costs more than a test
+    double test_secs = 0;         // --test-secs S: the time of one test for --pmax auto (0: measured on the card)
+    std::string file_depth;       // "Sieved to" of an --in-file with several k and several N (the start of --pmax auto)
+    int workers = 0;             // --workers W: candidates tested at once (0 = automatic, get_auto_workers)
     int threads = 1;              // --threads T: threads per candidate
     int report_step = 0;          // 0 = no --report (single progress line); N > 0 = classic [STEP] lines every N %
     bool detail = false;          // --detail
@@ -229,7 +267,7 @@ struct ProthOptions {
 // one k with several N -> as --n-start/--n-end with that k; several k and several N -> every line its own test.
 static bool detect_file_mode(ProthOptions& opt) {
     std::vector<std::pair<uint64_t, unsigned>> pairs;
-    if (!read_candidate_list(opt.in_file, pairs)) return false;
+    if (!read_candidate_list(opt.in_file, pairs, &opt.file_depth)) return false;
     if (pairs.empty()) {
         std::cerr << "[ERROR] No candidates in " << opt.in_file << " (expected lines \"k 2 n 1\" or an ABC header)\n";
         return false;
@@ -251,7 +289,7 @@ static bool detect_file_mode(ProthOptions& opt) {
     else {
         // several k and several N: every line its own test; with --sparse-sieve / --pstart / --sieve-only the pairs are
         // sieved first, all N in one pass (execute_sparse_multi_streaming_sieve; with --sieve-cpu any list, on the CPU)
-        opt.multi_sieve = opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only || opt.sieve_cpu >= 0;
+        opt.multi_sieve = opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only || opt.sieve_cpu >= 0 || opt.pmax_auto;
         opt.file_pairs = std::move(pairs);
     }
     return true;
@@ -375,7 +413,20 @@ static bool parse_args_proth(int argc, char** argv, ProthOptions& opt) {
         else if (arg == "--n-end" && i + 1 < argc) opt.n_end = read_n(arg, argv[++i]);
         else if (arg == "--k-start" && i + 1 < argc) opt.k_start = read_p(arg, argv[++i]);
         else if (arg == "--k-end" && i + 1 < argc) opt.k_end = read_p(arg, argv[++i]);
-        else if (arg == "--pmax" && i + 1 < argc) opt.pmax = read_p(arg, argv[++i]);
+        else if (arg == "--pmax" && i + 1 < argc) {
+            const std::string s = argv[++i];
+            opt.pmax_auto = (s == "auto");
+            if (!opt.pmax_auto) opt.pmax = read_p(arg, s);
+        }
+        else if (arg == "--test-secs" && i + 1 < argc) {   // the time of one test for --pmax auto, in seconds
+            const std::string s = argv[++i];
+            char* end = nullptr;
+            opt.test_secs = std::strtod(s.c_str(), &end);
+            if (end == s.c_str() || *end != '\0' || !(opt.test_secs > 0)) {
+                std::cerr << "[ERROR] --test-secs " << s << ": expected the seconds of one test, e.g. 3600\n";
+                n_ok = false;
+            }
+        }
         else if (arg == "--pstart" && i + 1 < argc) opt.pstart = read_p(arg, argv[++i]);
         else if (arg == "--workers" && i + 1 < argc) workers = std::stoi(argv[++i]);           // candidates tested at once
         else if (arg == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);           // threads per candidate
@@ -491,6 +542,143 @@ static std::string proth_name(uint64_t k, unsigned n) {
     return std::to_string(k) + "*2^" + std::to_string(n) + "+1  (" + std::to_string(digits) + " decimal digits)";
 }
 
+// ==========================================
+// --pmax auto
+// ==========================================
+static std::string fmt_secs(double s) {
+    char b[32];
+    if (s < 1) std::snprintf(b, sizeof(b), "%.3g ms", s * 1000);
+    else if (s < 120) std::snprintf(b, sizeof(b), "%.1f s", s);
+    else if (s < 7200) std::snprintf(b, sizeof(b), "%.1f min", s / 60);
+    else if (s < 172800) std::snprintf(b, sizeof(b), "%.1f h", s / 3600);
+    else std::snprintf(b, sizeof(b), "%.1f d", s / 86400);
+    return b;
+}
+
+// x rounded up to two significant digits (3712345678901 -> 3800000000000), so the depth reads well in the header.
+// The power of 10 is an integer: with -ffast-math std::pow(10, 14) is a few ulp off, and 12 * that gave
+// 1200000000000001 instead of 1.2e15 (from 1e15 up). Callers cap the result at 2^62.
+static uint64_t round_up_2digits(double x) {
+    if (x < 100) return (uint64_t)std::ceil(x);
+    if (x >= 9e18) return 9000000000000000000ull;
+    uint64_t scale = 1;
+    while (x / (double)scale >= 100.0) scale *= 10;   // scale = 10^(digits - 2), exact
+    return (uint64_t)std::ceil(x / (double)scale - 1e-9) * scale;   // 10..100 times scale
+}
+
+// Where --pmax auto starts: --pstart, else the depth the input file was sieved to, else 0
+static uint64_t auto_start(const ProthOptions& opt, const std::string& depth) {
+    if (opt.pstart > 0) return opt.pstart;
+    if (depth.empty()) return 0;
+    const double d = std::strtod(depth.c_str(), nullptr);
+    return d > 0 && d < 4.6e18 ? (uint64_t)d : 0;
+}
+
+// The time of one test for --pmax auto: --test-secs, else measured on the card for k*2^n+1 in a batch of cands
+static double auto_test_secs(const ProthOptions& opt, unsigned n, uint64_t k, size_t cands) {
+    if (opt.test_secs > 0) {
+        std::printf("[AUTO] One test: %s (--test-secs)\n", fmt_secs(opt.test_secs).c_str());
+        return opt.test_secs;
+    }
+    const double t = gpu_test_seconds(n, k, std::max<size_t>(cands, 2));
+    if (t > 0)
+        std::printf("[AUTO] One test of %llu*2^%u+1 on the card (in a batch): %s\n", (unsigned long long)k, n, fmt_secs(t).c_str());
+    else
+        std::cerr << "[ERROR] --pmax auto: the test time could not be measured on the card; give it with --test-secs S\n";
+    std::fflush(stdout);
+    return t;
+}
+
+// --pmax auto: the sieve runs in steps and stops where removing one more candidate costs more than testing it (the
+// usual rule for the sieve depth). The card checks a steady number r of primes per second, and the primes thin out as
+// 1 / ln P, so a step from lo to hi that took dt seconds gives r = (hi - lo) / (dt * the mean of ln P over the step).
+// By Mertens' theorem the share of candidates without a factor below P falls as 1 / ln P: at depth P one prime removes
+// S / (P ln P) * ln P = S / P candidates on average, so the sieve removes S r / P per second, and S itself falls as
+// ln(hi) / ln P. The sieve stops when P / (S r) reaches the test time T; otherwise the next step goes to the P where
+// it would (P ln P = T S r ln hi), at most 8x further, as the speed is measured again. (Measured on k=43,
+// n 5M-20M: the survivors after a step within 0.05% of S ln(lo) / ln(hi).) The counted removals
+// are printed beside the estimate: with a few hundred candidates they are too noisy to steer by. The first step (to
+// 1e9, or to 2x the start; from a start of 1e12 or more 1.25x) only measures, as its time includes the setup of the
+// sieve: the second goes 4x further. No step takes more than about MAX_STEP_SECS (P grows ~ r ln P per second), as the
+// list is saved after every step (save_auto_step) and a run cut off loses at most the step it was in.
+// step(lo, hi) sieves [lo, hi) and returns the number of candidates left. Returns the depth reached.
+static uint64_t sieve_auto_depth(uint64_t pstart, size_t s_in, double test_secs,
+                                 const std::function<size_t(uint64_t, uint64_t)>& step) {
+    const uint64_t P_CAP = 1ull << 62;
+    const uint64_t P_FIRST = 1000000000ull;
+    const double MAX_STEP_SECS = 3 * 3600.0;
+    uint64_t lo = pstart;
+    const double first = pstart >= 1000000000000ull ? 1.25 : 2.0;
+    uint64_t hi = pstart < P_FIRST / 2 ? P_FIRST : std::min(P_CAP, round_up_2digits(first * (double)pstart));
+    size_t s = s_in;
+    std::printf("[AUTO] --pmax auto: sieving from P = %s until one removed candidate costs more than one test (%s)\n",
+                depth_str(lo).c_str(), fmt_secs(test_secs).c_str());
+    std::fflush(stdout);
+    // one line a step (the sieve runs quiet: only their live progress line): the depth, the candidates left, the
+    // cost of a removal now against the test, the break-even estimate and the next step, or why it stops
+    struct Quiet {
+        Quiet() { presieve_set_quiet(true); }
+        ~Quiet() { presieve_set_quiet(false); }
+    } quiet;
+    auto line = [](const std::string& head, const std::string& tail) {
+        std::printf("%s%s\n", head.c_str(), tail.c_str());
+        std::fflush(stdout);
+    };
+    char b[256];
+    for (int stepno = 1;; ++stepno) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t left = step(lo, hi);
+        const double dt = std::max(1e-3, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        const size_t removed = s > left ? s - left : 0;
+        s = left;
+        std::snprintf(b, sizeof(b), "[AUTO] P = %s: %zu left (-%zu in %s)", depth_str(hi).c_str(), s, removed,
+                      fmt_secs(dt).c_str());
+        const std::string head = b;
+        if (s == 0) {
+            line(head, ": no candidates left");
+            return hi;
+        }
+        const double lnp = std::log((double)hi), lnlo = lo > 1 ? std::log((double)lo) : 0.0;
+        // the mean of ln P over [lo, hi] (hi ln hi - lo ln lo) / (hi - lo) - 1, and the primes checked per second
+        const double lavg = std::max(1.0, ((double)hi * lnp - (double)lo * lnlo) / (double)(hi - lo) - 1.0);
+        const double r = (double)(hi - lo) / dt / lavg;
+        const double per = (double)hi / ((double)s * r);   // seconds per removed candidate at P = hi (estimate)
+        if (hi >= P_CAP) {
+            line(head, "; stop at the largest P of the sieve (2^62)");
+            return hi;
+        }
+        const double next_cap = (double)hi + MAX_STEP_SECS * r * lnp;   // ~MAX_STEP_SECS of sieving at this speed
+        double next = std::min(4.0 * (double)hi, next_cap);
+        if (stepno == 1) {
+            std::snprintf(b, sizeof(b), ", measuring step; next %s", depth_str(std::min(P_CAP, round_up_2digits(next))).c_str());
+            line(head, b);
+        } else {
+            std::snprintf(b, sizeof(b), "; a removal ~%s vs a test %s", fmt_secs(per).c_str(), fmt_secs(test_secs).c_str());
+            const std::string cost = b;
+            if (per >= test_secs) {
+                line(head, cost + ": stop, removing a candidate costs more than testing it");
+                return hi;
+            }
+            const double A = test_secs * (double)s * r * lnp;
+            double p = (double)hi;
+            for (int i = 0; i < 60; ++i) p = A / std::log(p);
+            if (p < 1.05 * (double)hi) {
+                std::snprintf(b, sizeof(b), ": stop, the break-even point (P ~ %.3g) is reached", p);
+                line(head, cost + b);
+                return hi;
+            }
+            next = std::min(std::min(p, 8.0 * (double)hi), next_cap);
+            const double pe = std::min(p, (double)P_CAP);   // sieving left: the primes up to pe (~ P / ln P) at r per second
+            std::snprintf(b, sizeof(b), "; break-even ~%.3g in ~%s; next %s", p,
+                          fmt_secs(std::max(0.0, pe / std::log(pe) - (double)hi / lnp) / r).c_str(),
+                          depth_str(std::min(P_CAP, round_up_2digits(next))).c_str());
+            line(head, cost + b);
+        }
+        lo = hi;
+        hi = std::min(P_CAP, std::max(lo + 1, round_up_2digits(next)));
+    }
+}
+
 static int run_proth(const ProthOptions& opt) {
     bool is_n_range = (opt.n_start > 0);
     unsigned display_n = is_n_range ? opt.n_start : opt.n_pow2;
@@ -575,15 +763,33 @@ static int run_proth(const ProthOptions& opt) {
         std::vector<std::pair<uint64_t, unsigned>> pairs = opt.file_pairs;
         if (opt.multi_sieve) {
             auto t_sieve_0 = std::chrono::high_resolution_clock::now();
+            depth = depth_str(opt.pmax);
             if (opt.sieve_cpu >= 0) {
                 bool ok = false;
                 pairs = execute_cpu_multi_sieve(pairs, opt.pstart, opt.pmax, opt.sieve_cpu, &ok);
                 if (!ok) return 1;
             }
+            else if (opt.pmax_auto) {   // the test time at the N two thirds into the range, the largest k
+                unsigned n_lo = pairs[0].second, n_hi = pairs[0].second;
+                uint64_t k_hi = 0;
+                for (const auto& p : pairs) {
+                    n_lo = std::min(n_lo, p.second);
+                    n_hi = std::max(n_hi, p.second);
+                    k_hi = std::max(k_hi, p.first);
+                }
+                const double t = auto_test_secs(opt, n_lo + (unsigned)((uint64_t)(n_hi - n_lo) * 2 / 3), k_hi, pairs.size());
+                if (t <= 0) return 1;
+                const uint64_t p = sieve_auto_depth(auto_start(opt, opt.file_depth), pairs.size(), t,
+                    [&](uint64_t lo, uint64_t hi) {
+                        pairs = execute_sparse_multi_streaming_sieve(pairs, lo, hi);
+                        save_auto_step(opt.out_sieve, pairs, hi);
+                        return pairs.size();
+                    });
+                depth = depth_str(p);
+            }
             else pairs = execute_sparse_multi_streaming_sieve(pairs, opt.pstart, opt.pmax);
             auto t_sieve_1 = std::chrono::high_resolution_clock::now();
             std::cout << "[DONE] Sparse Sieve time: " << std::chrono::duration<double>(t_sieve_1 - t_sieve_0).count() << " s\n";
-            depth = depth_str(opt.pmax);
             if (!opt.out_sieve.empty() && !pairs.empty()) write_abc_list(opt.out_sieve, pairs, depth);
             if (opt.sieve_only) {
                 std::cout << "[INFO] The --sieve-only flag is active. Stopping before the primality test.\n";
@@ -622,7 +828,7 @@ static int run_proth(const ProthOptions& opt) {
                           << (depth.empty() ? "" : " (sieved to " + depth + ")") << std::endl;
             }
 
-            if (!opt.in_file.empty() && !(opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only)) {
+            if (!opt.in_file.empty() && !(opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only || opt.pmax_auto)) {
                 // as in the fixed-N mode: a file of survivors is tested directly (a deeper sieve: --pstart / --sieve-only)
                 if (!opt.pm1_only || opt.detail)   // (P-1 alone: the list goes to P-1, not to a test)
                     std::cout << "[INFO] Bypassing GPU sieve. Directly loading candidates for primality test.\n";
@@ -632,10 +838,28 @@ static int run_proth(const ProthOptions& opt) {
             }
             else {
                 auto t_sieve_0 = std::chrono::high_resolution_clock::now();
-                final_survivors_n = execute_n_range_streaming_sieve(opt.k_start, opt.n_start, opt.n_end, opt.pstart, opt.pmax, loaded_ns);
+                if (opt.pmax_auto) {   // the test time at the N two thirds into the range
+                    const unsigned n_t = opt.n_start + (unsigned)((uint64_t)(opt.n_end - opt.n_start) * 2 / 3);
+                    const size_t s0 = loaded_ns.empty() ? (size_t)(opt.n_end - opt.n_start + 1) : loaded_ns.size();
+                    const double t = auto_test_secs(opt, n_t, opt.k_start, s0);
+                    if (t <= 0) return 1;
+                    final_survivors_n = loaded_ns;
+                    const uint64_t p = sieve_auto_depth(auto_start(opt, depth), s0, t, [&](uint64_t lo, uint64_t hi) {
+                        final_survivors_n = execute_n_range_streaming_sieve(opt.k_start, opt.n_start, opt.n_end, lo, hi,
+                                                                            final_survivors_n);
+                        std::vector<std::pair<uint64_t, unsigned>> kn;
+                        for (uint32_t n_val : final_survivors_n) kn.emplace_back(opt.k_start, n_val);
+                        save_auto_step(opt.out_sieve, kn, hi);
+                        return final_survivors_n.size();
+                    });
+                    depth = depth_str(p);
+                }
+                else {
+                    final_survivors_n = execute_n_range_streaming_sieve(opt.k_start, opt.n_start, opt.n_end, opt.pstart, opt.pmax, loaded_ns);
+                    depth = depth_str(opt.pmax);
+                }
                 auto t_sieve_1 = std::chrono::high_resolution_clock::now();
                 std::cout << "[DONE] Sieve time: " << std::chrono::duration<double>(t_sieve_1 - t_sieve_0).count() << " s\n";
-                depth = depth_str(opt.pmax);
             }
         }
 
@@ -668,9 +892,23 @@ static int run_proth(const ProthOptions& opt) {
 
         if (!opt.in_file.empty()) {
             std::vector<uint64_t> loaded_ks = load_survivors_from_file(opt.in_file, opt.n_pow2, &depth);
-            if (opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only) {
+            if (opt.sparse_sieve || opt.pstart > 0 || opt.sieve_only || opt.pmax_auto) {
                 auto t_sieve_0 = std::chrono::high_resolution_clock::now();
-                if (!loaded_ks.empty()) {
+                if (!loaded_ks.empty() && opt.pmax_auto) {
+                    const double t = auto_test_secs(opt, opt.n_pow2, *std::max_element(loaded_ks.begin(), loaded_ks.end()),
+                                                    loaded_ks.size());
+                    if (t <= 0) return 1;
+                    final_survivors = loaded_ks;
+                    const uint64_t p = sieve_auto_depth(auto_start(opt, depth), loaded_ks.size(), t, [&](uint64_t lo, uint64_t hi) {
+                        final_survivors = execute_sparse_streaming_sieve(final_survivors, opt.n_pow2, lo, hi);
+                        std::vector<std::pair<uint64_t, unsigned>> kn;
+                        for (uint64_t k : final_survivors) kn.emplace_back(k, opt.n_pow2);
+                        save_auto_step(opt.out_sieve, kn, hi);
+                        return final_survivors.size();
+                    });
+                    depth = depth_str(p);
+                }
+                else if (!loaded_ks.empty()) {
                     final_survivors = execute_sparse_streaming_sieve(loaded_ks, opt.n_pow2, opt.pstart, opt.pmax);
                     depth = depth_str(opt.pmax);
                 }
@@ -694,10 +932,28 @@ static int run_proth(const ProthOptions& opt) {
         }
         else {
             auto t_sieve_0 = std::chrono::high_resolution_clock::now();
-            final_survivors = execute_full_streaming_sieve(opt.k_start, opt.k_end, opt.n_pow2, opt.pmax);
+            if (opt.pmax_auto) {   // the first step sieves the whole range of k from 0, the next ones the survivors
+                const size_t s0 = (size_t)((opt.k_end - opt.k_start) / 2 + 1);
+                const double t = auto_test_secs(opt, opt.n_pow2, opt.k_end, s0);
+                if (t <= 0) return 1;
+                bool first = true;
+                const uint64_t p = sieve_auto_depth(0, s0, t, [&](uint64_t lo, uint64_t hi) {
+                    final_survivors = first ? execute_full_streaming_sieve(opt.k_start, opt.k_end, opt.n_pow2, hi)
+                                            : execute_sparse_streaming_sieve(final_survivors, opt.n_pow2, lo, hi);
+                    first = false;
+                    std::vector<std::pair<uint64_t, unsigned>> kn;
+                    for (uint64_t k : final_survivors) kn.emplace_back(k, opt.n_pow2);
+                    save_auto_step(opt.out_sieve, kn, hi);
+                    return final_survivors.size();
+                });
+                depth = depth_str(p);
+            }
+            else {
+                final_survivors = execute_full_streaming_sieve(opt.k_start, opt.k_end, opt.n_pow2, opt.pmax);
+                depth = depth_str(opt.pmax);
+            }
             auto t_sieve_1 = std::chrono::high_resolution_clock::now();
             std::cout << "[DONE] Sieve time: " << std::chrono::duration<double>(t_sieve_1 - t_sieve_0).count() << " s\n";
-            depth = depth_str(opt.pmax);
         }
 
         if (!opt.out_sieve.empty() && !final_survivors.empty()) {
@@ -866,6 +1122,8 @@ int main(int argc, char** argv) {
                   << "       prothlogic --n <N> --k <a>-<b>  fixed N, every k from a to b [--pmax P] [--in-file file.txt]\n"
                   << "       prothlogic --k <k> --n <a>-<b>  fixed k, every N from a to b [--pmax P] [--in-file file.txt]\n"
                   << "                     (numbers as 5000000 or 5e6; the older --k-start/--k-end, --n-start/--n-end work too)\n"
+                  << "       [--pmax auto [--test-secs S]]  the GPU sieve stops where removing one more candidate costs\n"
+                  << "                     more than one test (measured on the card at the N two thirds into the range)\n"
                   << "       [--workers W] candidates tested at once (default: automatic)\n"
                   << "       [--threads T] threads per candidate (default 1)\n"
                   << "       [--detail]    calibration, FFT engine, speed estimate, Max Err every 25%\n"
@@ -928,6 +1186,23 @@ int main(int argc, char** argv) {
                   << "        (--n N --k A-B or --k K --n A-B), or list the (k, n) pairs in a file for --in-file\n";
         return 1;
     }
+
+    if (opt.pmax_auto) {
+        if (opt.sieve_cpu >= 0) {
+            std::cerr << "[ERROR] --pmax auto steers the GPU sieve; --sieve-cpu needs --pstart P0 --pmax P1\n";
+            return 1;
+        }
+        if (opt.pm1_only) {
+            std::cerr << "[ERROR] --pmax auto compares the sieve with the Proth test: not with --pm1-only / --ecm-only\n";
+            return 1;
+        }
+        if (!opt.gpu && opt.test_secs <= 0) {
+            std::cerr << "[ERROR] --pmax auto measures one test on the card: add --gpu-only (or --gpu), or give the time of\n"
+                      << "        one test with --test-secs S (e.g. a CPU test: the seconds of one candidate)\n";
+            return 1;
+        }
+    }
+    else if (opt.test_secs > 0) std::cout << "[INFO] --test-secs is used only with --pmax auto\n";
 
     return run_proth(opt);
 }

@@ -26,6 +26,9 @@ int gpu_streams(unsigned n, uint64_t k);
 // "[GPU] quick test ...") picks the fastest count that fits the card memory; kept per n, k. LOTR_GPU_STREAMS forces
 // the count, LOTR_GPU_AUTOTUNE=0 = gpu_streams alone
 int gpu_streams_auto(unsigned n, uint64_t k, size_t cands);
+// seconds of one test of k*2^n+1 in a batch of cands on the card (n - 1 squarings at the measured speed, a share of
+// the card when several run at once); 0 = no plan or an error. For --pmax auto (cli.cpp)
+double gpu_test_seconds(unsigned n, uint64_t k, size_t cands);
 // nullptr when there is no plan for this n, k (the reason in info); info = the plan otherwise
 GpuEngine* gpu_create(unsigned n, uint64_t k, int device, std::string& info);
 void gpu_destroy(GpuEngine* g);

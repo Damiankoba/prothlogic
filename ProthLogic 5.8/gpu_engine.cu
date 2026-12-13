@@ -26,7 +26,12 @@ static uint64_t g_sparse_kmin = 0, g_sparse_kmax = 0;
 #define SIEVE_TILE_WORDS 8192                          // 32 KB of shared memory per tile
 #define SIEVE_TILE_BITS (SIEVE_TILE_WORDS * 32)        // 262144 bits = 524288 numbers
 #define SIEVE_TILE_PRIME_LIMIT 65536
+#define SIEVE_WARP_PRIME_LIMIT 8192                    // tile primes below it: one warp per prime (the lanes 32 p apart)
 static uint32_t g_num_tile_primes = 0;                 // how many leading (sorted) primes go through the tiles
+static uint32_t g_tile_w0 = 0, g_tile_c0 = 0;          // the first prime > 31 (after the wheel), the first >= SIEVE_WARP_PRIME_LIMIT
+// LOTR_SIEVE_OLDGEN=1: the window generation and the prime extraction of the first version (a thread per prime in the tiles,
+// a thread per bit in the extraction), for comparison
+static const bool g_sieve_oldgen = (std::getenv("LOTR_SIEVE_OLDGEN") != nullptr);
 
 struct SieveTimer {
     double& acc;
@@ -63,6 +68,10 @@ extern "C" void load_small_primes_to_gpu(const uint64_t* small_primes, uint64_t 
     cudaMemcpy(d_small_primes_vram, small_primes, num_small_primes * sizeof(uint64_t), cudaMemcpyHostToDevice);
     g_num_tile_primes = 0;
     while (g_num_tile_primes < num_small_primes && small_primes[g_num_tile_primes] < SIEVE_TILE_PRIME_LIMIT) ++g_num_tile_primes;
+    g_tile_w0 = 0;
+    while (g_tile_w0 < g_num_tile_primes && small_primes[g_tile_w0] <= 31) ++g_tile_w0;
+    g_tile_c0 = g_tile_w0;
+    while (g_tile_c0 < g_num_tile_primes && small_primes[g_tile_c0] < SIEVE_WARP_PRIME_LIMIT) ++g_tile_c0;
 }
 
 // =========================================================================
@@ -101,6 +110,93 @@ __global__ void mark_small_tiled_kernel(
         for (uint64_t b = (m - X0) >> 1; b < tile_bits; b += p) {
             atomicAnd(&tile[b >> 5], ~(1u << (b & 31)));
         }
+    }
+    __syncthreads();
+
+    for (uint32_t i = threadIdx.x; i < tile_words; i += blockDim.x) {
+        d_bitmask[(base_bit >> 5) + i] = tile[i];
+    }
+}
+
+// The same tile with the work spread evenly (the kernel above: a thread per prime, so the thread of p = 3 made ~87k
+// serial steps a tile while its block waited; ~58% of the list sieve at 1e15 was window generation):
+//  - the wheel 3 .. 31: every word starts as the mask of its numbers without these factors (the bits j = r, r + p, ...
+//    with X0 + 64 i + 2 r = 0 mod p), no loop per prime. It also clears p itself, so the bits of 3 .. 31 are set back
+//    when the tile holds them (the window from 0); a multiple p k with 3 <= k < p has a smaller prime factor q with
+//    q^2 < p k, so the start at p^2 of the other primes changes nothing.
+//  - 37 <= p < SIEVE_WARP_PRIME_LIMIT: one warp per prime, lane l marks b0 + l p, b0 + (l + 32) p, ...
+//  - the rest of the tile primes: a thread per prime as before (at most 32 multiples in a tile).
+// The same bits as mark_small_tiled_kernel.
+__device__ __forceinline__ uint32_t sieve_wheel_word(uint32_t i, const uint32_t* x0p) {
+    constexpr uint32_t WP[10] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31};
+    uint32_t keep = 0xFFFFFFFFu;
+#pragma unroll
+    for (int t = 0; t < 10; ++t) {
+        const uint32_t p = WP[t];
+        const uint32_t a = (x0p[t] + (64u * i) % p) % p;              // (X0 + 64 i) mod p
+        const uint32_t r = ((p - a) % p) * ((p + 1) / 2) % p;          // the bit j: 2 j = -a mod p
+        uint32_t m = 0;
+        for (uint32_t j = r; j < 32; j += p) m |= 1u << j;
+        keep &= ~m;
+    }
+    return keep;
+}
+
+__global__ void mark_small_tiled_kernel2(
+    uint32_t* d_bitmask,
+    uint64_t window_start,
+    uint64_t window_size,
+    const uint64_t* small_primes,
+    uint32_t w0,                 // the first prime > 31
+    uint32_t c0,                 // the first prime >= SIEVE_WARP_PRIME_LIMIT
+    uint32_t num_tile_primes)
+{
+    constexpr uint32_t WP[10] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31};
+    __shared__ uint32_t tile[SIEVE_TILE_WORDS];
+
+    const uint64_t elements = window_size / 2;
+    const uint64_t base_bit = (uint64_t)blockIdx.x * SIEVE_TILE_BITS;
+    if (base_bit >= elements) return;
+    const uint64_t rest = elements - base_bit;
+    const uint32_t tile_bits = (uint32_t)(rest < (uint64_t)SIEVE_TILE_BITS ? rest : (uint64_t)SIEVE_TILE_BITS);
+    const uint32_t tile_words = (tile_bits + 31) / 32;
+    const uint64_t X0 = window_start + 2 * base_bit + 1;      // number corresponding to bit 0 of the tile (odd)
+    const uint64_t window_end = window_start + window_size;
+
+    uint32_t x0p[10];
+#pragma unroll
+    for (int t = 0; t < 10; ++t) x0p[t] = (uint32_t)(X0 % WP[t]);
+    for (uint32_t i = threadIdx.x; i < SIEVE_TILE_WORDS; i += blockDim.x) tile[i] = sieve_wheel_word(i, x0p);
+    __syncthreads();
+
+    const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarp = blockDim.x >> 5;
+    const uint32_t wa = w0 < num_tile_primes ? w0 : num_tile_primes, wb = c0 < num_tile_primes ? c0 : num_tile_primes;
+    for (uint32_t pi = wa + warp; pi < wb; pi += nwarp) {        // one warp per prime
+        const uint64_t p = small_primes[pi];
+        if (p * p >= window_end) continue;                       // (the same for the whole warp)
+        uint64_t m = ((X0 + p - 1) / p) * p;
+        if (m < p * p) m = p * p;
+        if ((m & 1ULL) == 0) m += p;
+        for (uint64_t b = ((m - X0) >> 1) + (uint64_t)lane * p; b < tile_bits; b += 32 * p)
+            atomicAnd(&tile[b >> 5], ~(1u << (b & 31)));
+    }
+    for (uint32_t pi = wb + threadIdx.x; pi < num_tile_primes; pi += blockDim.x) {   // a thread per prime
+        const uint64_t p = small_primes[pi];
+        if (p * p >= window_end) continue;
+        uint64_t m = ((X0 + p - 1) / p) * p;
+        if (m < p * p) m = p * p;
+        if ((m & 1ULL) == 0) m += p;
+        for (uint64_t b = (m - X0) >> 1; b < tile_bits; b += p)
+            atomicAnd(&tile[b >> 5], ~(1u << (b & 31)));
+    }
+    __syncthreads();
+    if (X0 <= 31 && threadIdx.x == 0) {                          // the wheel primes themselves (the window from 0)
+#pragma unroll
+        for (int t = 0; t < 10; ++t)
+            if (WP[t] >= X0) {
+                const uint64_t b = (WP[t] - X0) >> 1;
+                if (b < tile_bits) atomicOr(&tile[b >> 5], 1u << (b & 31));
+            }
     }
     __syncthreads();
 
@@ -199,9 +295,14 @@ extern "C" void generate_sieve_window_on_gpu_vram(
     uint32_t num_tile_primes = (g_num_tile_primes < num_small_primes) ? g_num_tile_primes : (uint32_t)num_small_primes;
     uint64_t num_tiles = (elements + SIEVE_TILE_BITS - 1) / SIEVE_TILE_BITS;
     if (num_tiles > 0) {
-        mark_small_tiled_kernel<<<(unsigned)num_tiles, 256>>>(
-            d_vram_bit_mask, window_start, window_size, d_small_primes_vram, num_tile_primes
-        );
+        if (g_sieve_oldgen)
+            mark_small_tiled_kernel<<<(unsigned)num_tiles, 256>>>(
+                d_vram_bit_mask, window_start, window_size, d_small_primes_vram, num_tile_primes
+            );
+        else
+            mark_small_tiled_kernel2<<<(unsigned)num_tiles, 256>>>(
+                d_vram_bit_mask, window_start, window_size, d_small_primes_vram, g_tile_w0, g_tile_c0, num_tile_primes
+            );
     }
     // 2) large primes: one warp per prime (4 warps in a block of 128 threads); 3) the huge ones (>= window_size / 64):
     //    one thread per prime
@@ -280,15 +381,68 @@ __global__ void extract_primes_kernel(
     }
 }
 
+// The same primes with a thread per 32-bit word instead of a thread per bit (32x fewer threads, the word read once):
+// the warp sums the counts of its words (inclusive scan by shuffles), one atomicAdd a warp, and every thread writes its
+// primes in order. The order in the batch differs from extract_primes_kernel; the checks do not depend on it.
+__global__ void extract_primes_kernel2(
+    const uint32_t* d_window_bitmask,
+    uint64_t window_start,
+    uint64_t pmax,
+    uint64_t odd_elements_in_window,
+    uint64_t* d_prime_batch,
+    int* d_prime_count)
+{
+    const uint64_t w = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+    const uint64_t nwords = (odd_elements_in_window + 31) / 32;
+    const uint32_t lane = threadIdx.x & 31;
+    const uint64_t base = window_start + 64 * w + 1;              // the number of bit 0 of the word
+    uint32_t bits = 0;
+    if (w < nwords) {
+        bits = d_window_bitmask[w];
+        const uint64_t rest = odd_elements_in_window - 32 * w;     // (> 0)
+        if (rest < 32) bits &= (1u << rest) - 1;
+        if (base < 3) bits &= ~1u;                                 // (the number 1)
+        if (base > pmax) bits = 0;
+        else if (base + 62 > pmax) {
+            const uint64_t nb = (pmax - base) / 2 + 1;             // the bits up to pmax
+            if (nb < 32) bits &= (1u << nb) - 1;
+        }
+    }
+    const int c = __popc(bits);
+    int s = c;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int t = __shfl_up_sync(0xFFFFFFFFu, s, o);
+        if ((int)lane >= o) s += t;
+    }
+    const int total = __shfl_sync(0xFFFFFFFFu, s, 31);
+    if (total == 0) return;
+    int off = 0;
+    if (lane == 31) off = atomicAdd(d_prime_count, total);
+    off = __shfl_sync(0xFFFFFFFFu, off, 31) + s - c;
+    while (bits) {
+        const int i = __ffs(bits) - 1;
+        bits &= bits - 1;
+        d_prime_batch[off++] = base + 2ull * (uint64_t)i;
+    }
+}
+
 extern "C" int extract_primes_on_gpu(uint64_t window_start, uint64_t window_size, uint64_t pmax) {
     uint64_t odd_elements = window_size / 2;
     SieveTimer _t_ext(g_t_extract);
     int threads = 256;
-    int blocks = (odd_elements + threads - 1) / threads;
-
-    extract_primes_kernel<<<blocks, threads>>>(
-        d_vram_bit_mask, window_start, pmax, odd_elements, d_internal_prime_batch, d_internal_prime_count
-    );
+    if (g_sieve_oldgen) {
+        int blocks = (odd_elements + threads - 1) / threads;
+        extract_primes_kernel<<<blocks, threads>>>(
+            d_vram_bit_mask, window_start, pmax, odd_elements, d_internal_prime_batch, d_internal_prime_count
+        );
+    } else {
+        const uint64_t nwords = (odd_elements + 31) / 32;
+        const unsigned blocks = (unsigned)((nwords + threads - 1) / threads);
+        extract_primes_kernel2<<<blocks, threads>>>(
+            d_vram_bit_mask, window_start, pmax, odd_elements, d_internal_prime_batch, d_internal_prime_count
+        );
+    }
     
     // HARD GUARD AGAINST A SILENT KERNEL FAILURE
     cudaError_t err = cudaDeviceSynchronize();
